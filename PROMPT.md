@@ -22,20 +22,25 @@ wood: correctness of the G-code beats everything else.**
 - The Python package `cheeseshop` lives in the page as `<script type="text/x-python"
   data-path="cheeseshop/…/x.py">` blocks. At start-up they are written into Pyodide's file system
   under `/home/pyodide/` and imported. You may `loadPackage(["numpy", "shapely"])` (both ship
-  with Pyodide); use numpy for heightmaps and shapely for polygon union/offset/difference.
+  with Pyodide) for the §6 generators: numpy for heightmaps, shapely for polygon
+  union/offset/difference. The core and §5 need neither, so start up without them.
 - Python runs in a **Web Worker** built at run time from the page's own text (a Blob URL that
   `importScripts` Pyodide). Within 4 s the worker must post `{type:"alive"}`. If it doesn't (some
   browsers lock down workers on file://), or the Worker constructor throws, run the same host
   code on the page instead.
-- All lengths are mm internally; an inch job is still computed in mm and written with G20 by
-  the post (keep the original's simplification: **units switch only the post's header and number
-  format**, so tell the user in the Units help that inch jobs take inch numbers everywhere).
+- Units: **units switch only the post's header (G20/G21) and number format**. Every number in
+  the job, including all the defaults in this spec (which are mm), is taken in the job's units.
+  That is a hazard, so make it loud: the Units help says "inches: every number, including the
+  defaults, is read as inches; check each field", and an inch job always shows the warning "inch
+  job: the defaults are millimetre values; check every depth and size".
 - G-code conventions: absolute (G90), XY plane (G17), feed per minute (G94). **Z0 = top of the
   stock**, cutting is negative Z. X0 Y0 = the work zero chosen in the Stock step. Climb milling is
   defined for an M3 (clockwise) spindle.
 - **Safety invariants** (hold for every operation; §8's self-test checks them):
-  1. Never rapid (G0) below Z = stock top + clearance except straight down onto a spot that is
-     already cut at least that deep, or over a holding tab that is already cut flat.
+  1. Never rapid (G0) into material: a rapid may only go as low as a small margin above the
+     material at that spot (the stock top, or the floor already cut there). Approaches rapid to
+     top + clearance (the drill ops: to their retract height above the top), then feed down.
+     Hopping over a holding tab whose top is already cut flat is allowed.
   2. Every feed move has F > 0. No NaN, no Infinity, no `-0` anywhere in the output.
   3. Every op starts and ends at safe Z. Tool changes retract to safe Z first.
   4. Depth passes never take more than the op's max stepdown.
@@ -104,9 +109,12 @@ the steps above change). On discovery every op gets **injected** at the front of
   bottom-centre, top-centre, left-centre, right-centre`; default "as set"), `place_x`, `place_y`
   (length, shown when place ≠ "as set"). Meaning: move the finished toolpath so that point of its
   cut outline (cutting-move extent widened by the tool radius) lands on (Place X, Place Y).
-- Any field named `feed` or `plunge` of type feed becomes default 0, min 0, with help "0 = the
-  tool's". At build time 0 is replaced by the tool's feed (or plunge, when the label contains
-  "plunge").
+- Only fields whose **key** is `feed` or `plunge` (and of type feed) become default 0, min 0,
+  flagged `tool_feed`, with help "0 = the tool's". At build time a flagged field left at 0 takes
+  the tool's plunge if its label contains "plunge" (e.g. Drill holes' `feed` is labelled "Plunge
+  feed"), else the tool's feed. Other feed fields (`rbFeed`, `fFeed`…) keep their own defaults.
+  So the feed/plunge numbers given per op in §5/§6 are only the original's typical values. In
+  the app those two fields start at 0 = the tool's.
 
 Shared param blocks (`ops/_common.py`):
 `depth(d)` → `depth` (length, d, min .001) + `stepdown` ("Max stepdown", 1.5, min .01);
@@ -116,7 +124,9 @@ conventional` (auto = the job's); `RAMP` → `ramp_angle` 3° (0–30); `FINISH`
 `auto,…opts` ("auto = plunge only if the tool is center-cutting").
 `climb(p,ctx)` resolves auto. `pick_entry(p,ctx,prefer,safe)`: auto → prefer, unless prefer is
 plunge and the tool can't plunge (then safe); warn when "plunge" is forced on a non-centre-cutting
-tool.
+tool. Each op's (prefer, safe): pocket.rect (ramp, ramp), profile.rect (ramp, ramp),
+pocket.circle and counterbore (helix, helix), slot.line (plunge, ramp), path.arc (plunge, ramp).
+**Ramps and helixes run at the cutting feed**; straight plunges at the plunge feed.
 
 Through-stock block (`ops/_through.py`), on the drilling ops (drill points, drill grid, bolt circle,
 grill: they share the drill fields) and the rectangle profile: `through` (bool "Through stock") and
@@ -135,8 +145,10 @@ Job JSON:
  "steps": [{"op": "pocket.rect", "tool": 1, "enabled": true, "params": {}}]}
 ```
 `build` returns `(Toolpath, warnings)` or raises `JobError("step 2 (Rectangular pocket): …")`:
-1. Validate the tools: type in flat/ball/vbit/drill, diameter > 0, and a V-bit needs 0 < angle <
-   180. No tools: "the job has no tools". No enabled steps: "add an operation to generate G-code".
+1. Validate the tools: type in flat/ball/vbit/drill, diameter > 0, rpm > 0, tool feed and plunge
+   > 0, and a V-bit needs 0 < angle < 180. Validate the job: clearance > 0 and safe Z ≥
+   clearance. No tools: "the job has no tools". No enabled steps: "add an operation to generate
+   G-code".
 2. Rapid to safe Z. Then for each enabled step: look up the op and tool, then validate the params.
    Fill tool feeds for 0 fields, the stock thickness into `THICKNESS`, and the through-stock depth.
 3. On a tool change: spindle off (if one was running), safe Z, `ToolChange(first=…)`, spindle on
@@ -150,7 +162,8 @@ Job JSON:
    tool type isn't allowed. Allowed types: V-carve, Scroll frame, V-bit mitre box: vbit. Image
    relief: flat/ball/vbit. Dome, Landscape stand: flat/ball. Bezel, Ruler, Test pattern: any. Arc,
    Slot: flat/ball/vbit. Drill ops: flat/drill. Everything else: flat.
-7. **Overlap check**: rasterise each step's cutting moves (below top − 0.05) into 2 mm cells.
+7. **Overlap check**: rasterise each step's cutting moves (tool-centre lines below top − 0.05)
+   into 2 mm cells.
    If two steps of *different* ops share > 20 cells and > 2 % of the smaller one's cells, or ≥ 3
    cells and ≥ 50 % of it, warn "`label` cuts where `other label` already cut (about N mm²): check
    the positions if that isn't meant".
@@ -167,12 +180,14 @@ Job JSON:
 - Header: `(title)`, `(post: Label, units: mm)`, `G90 G94 G17`, `G21` or `G20`.
 - Moves: modal suppression. Only changed axes are written. A move with no changed axis is
   dropped. F is written only when it changes. Arcs always write X Y (and Z if it changed), I J.
+- Every line that moves writes its G0/G1/G2/G3 word (no modal G-word suppression).
 - First tool: `(Load tool T1 name D6.35)`. Later tools: `M5`, `G0 Z<safe>`, `(Change to T2 …, then
-  resume)`, `M0`, and forget the known Z (the operator may touch off).
+  resume)`, `M0`, and forget the known Z (the operator may touch off). An extra M5 next to the
+  job's own spindle-off is harmless; don't bother removing it.
 - Spindle `M3 S<rpm>` / `M5`. Dwell `G4 P<s>`. Footer `M5`, `G0 Z<safe>`, program end.
-- Dialects: **grbl** (GRBL 1.1, M2), **fluidnc** (same), **fluidnc_m6** (tool change =
-  comment + `Tn M6`), **linuxcnc** (`%` first and last, `G40 G49 G80` after the header,
-  `Tn M6` + `G43 Hn`, `M30`).
+- Dialects: **grbl** (GRBL 1.1, M2), **fluidnc** (same), **fluidnc_m6** (every tool change,
+  the first included, = comment + `Tn M6`, no M0), **linuxcnc** (`%` first and last, `G40 G49
+  G80` after the header, every tool = comment + `Tn M6` + `G43 Hn`, no M0, `M30`).
 - With a cache and `tp.spans`, emit each step from a fresh modal state and keep its text, so an
   unchanged step's G-code is reused.
 
@@ -181,15 +196,15 @@ Walk the IR from an unknown start position. Moves before X, Y and Z are all know
 Arcs become points every 6°, with Z interpolated. Output:
 `segments: [{k: "r"|"f", t: [tool Ø, type, angle], p: [x,y,z,x,y,z,…]}]` (a new segment
 whenever the kind or tool changes; points rounded to 4 dp), `bounds` (all moves), `cut_bounds`
-(feeds only), `time_s` = (feed distance / F + rapid distance / rapid_rate) · 60 + dwells,
+(all feed moves, so it includes the short feed from the clearance plane to the top; that's
+fine), `time_s` = (3-D feed distance / F + 3-D rapid distance / rapid_rate) · 60 + dwells,
 `feed_distance`. Cache per step like the post.
 
 ### 2.8 API (`api.py`)
 - `list_ops_json()` → `{version, ops: [{…META, params}], posts: [{name, label}]}`, with ops
   sorted by category then id.
 - `run_job_json(job_json, post)`: if the input equals the last call's, return the last answer.
-  Otherwise build, post and analyse. Add a machine-limits warning if `job.machine` = {x:[lo,hi],…}
-  is set, and add the **stock warnings** below. Return
+  Otherwise build, post and analyse, and add the **stock warnings** below. Return
   `{ok, gcode, lines, warnings, notes, segments, bounds, cut_bounds, time_s, feed_distance}` or
   `{ok:false, error}`.
 - **Stock warnings** (silent while the size or thickness isn't set). The stock rectangle in machine
@@ -198,6 +213,7 @@ whenever the kind or tool changes; points rounded to 4 dp), `bounds` (all moves)
   (largest tool radius + 1.5 mm); outlines and facing run a radius plus 1 mm past an edge on
   purpose. Warn "cuts reach Z−z, N mm below the T mm stock: into the spoilboard" when the deepest
   feed is more than T + 2 below the top.
+- `selftest_op_json(op_id)` for §8 (the checker itself lives in `sim/check.py`).
 
 ---
 
@@ -240,8 +256,13 @@ whenever the kind or tool changes; points rounded to 4 dp), `bounds` (all moves)
   don't all fit on the W x H sheet (no room for the X panel, a x b): use a bigger sheet or cut
   fewer panels per job". Then `travel_order` (nearest panel first from the origin).
 - `reverse_loops(tp, plunge, top)`: run every closed lap the other way (climb ↔ conventional),
-  for generators that only cut one way. A rapid that would now step down off a tab becomes a
-  plunge feed.
+  for generators that only cut one way. A *lap* is a run of rapids/feeds that leaves a point and
+  comes back to the same X, Y and Z without rising above the stock top (hops over tabs stay below
+  it). Open paths (spirals, rasters) are left alone. Reversed, a rapid that would now go *down*
+  (stepping off a tab) becomes a plunge feed.
+- Nesting margins: the usable sheet is margin…size − margin. Each panel's slot is its size + 2·kerf
+  + gap, and the trailing gap may hang past the usable edge (the free area starts as size − 2·margin
+  + gap).
 
 ---
 
@@ -268,7 +289,8 @@ Main grid (container queries on the shell):
 ### 4.3 Job pane: a three-step flow
 A row of four tab buttons: **1 Stock**, **2 Tools N**, **3 Operations N**, and a small gear button
 (no label, tooltip "Machine: …"). A job with no steps opens on Stock, one with steps on
-Operations. New job → Stock. An imported job uses the same rule.
+Operations. New job (after a "Start a new job? The current job is replaced." confirm; only step
+deletion goes without one) → Stock. An imported job uses the same rule.
 
 **1 Stock** (the first thing the user does): a one-line explanation ("The block you are cutting.
 Its size places the work zero, draws the stock in the preview and warns when a cut runs off it;
@@ -296,8 +318,13 @@ and others close. The body is the op's fields in a 3-column grid, rendered from 
   image is drawn onto white, scaled to at most 600 px on its longer side, turned into
   luminance (0.2126 R + 0.7152 G + 0.0722 B) and stored as base64 grey.
 - fields whose `when` isn't met are hidden. Re-render when a select changes.
-- `stock: true` fields show the Setup value, labelled "(Setup)", and editing them edits the
-  job's stock thickness.
+- `stock: true` fields show the Stock thickness when it is set, labelled "(Stock)", and editing
+  them edits the job's stock thickness.
+- Labels that don't fit are cut off with "…"; the full label and the help text are in the
+  field's tooltip.
+- An imported SVG's `shapes` = `{paths: [{pts: [[x,y],…], closed: bool}], groove: bool}` in mm,
+  Y up. `groove` is true when the art is all strokes (no fills), for V-carve's "auto". Use the
+  same structure for DXF files, parsed in Python.
 
 Editing: focusing a field selects its text. Clearing it and leaving restores the old value; Esc
 restores it; Enter commits. **Per-op memory**: the last params and tool used for each op are kept
@@ -313,7 +340,8 @@ with no backlash. Conventional: safer on belt-driven or loose machines."), Safe 
 Every edit saves the job to localStorage (`cheeseshop.job.v1`; if that fails, show "This job is
 too big for the browser to keep (or storage is off): use Export to save it"). It then schedules a
 run after max(200 ms, 1.5 × the last run time) capped at 1500 ms. Only one run is in flight at a
-time: an edit during a run is queued, and only the newest result is shown. The worker returns
+time: an edit during a run is queued, and only the newest result is shown. A result that is
+already stale (a newer run is queued) is dropped. The worker returns
 segment points as **Float32Array**s, transferred rather than copied.
 
 ### 4.5 Output
@@ -328,19 +356,23 @@ segment points as **Float32Array**s, transferred rather than copied.
   **stock** as a dashed gold rectangle with a faint fill and a label "stock 200 × 100 × 19" (Top),
   or its thickness band 0…−T (Side). Fit includes the stock. Rapids are drawn dashed and dim,
   as one path. Feeds use 8 depth bands, deeper = brighter gold, one path per band. A
-  plunge from the top that has no XY movement draws a small circle (a drilled hole).
+  feed with no XY movement that goes from at or above the top to below it draws a small circle
+  (a drilled hole). The entry feed from the clearance plane down to the top doesn't.
 - **Sim** mode: a heightmap over the cut bounds (+ the largest tool radius + 2 mm), cell =
   max(0.08 mm, span/700). Stamp every feed sample (every 0.8 cell) with its tool's shape: flat
   0, ball R − √(R² − r²), V r / tan(angle/2). Shade it with a top-left light and darker for
-  depth, in wood tones (214, 170, 106). Mark in red every rapid that passes below the surface
-  already cut ("N rapid gouges (red)"). Caption: "simulated cut · deepest D mm".
+  depth, in wood tones (214, 170, 106). Mark in red every rapid whose **tool-centre point**
+  passes more than 0.05 mm below the surface already cut there ("N rapid gouges (red)"). Caption: "simulated cut · deepest D mm".
 
 ---
 
 ## 5. Operations: the standard library
 
-Positions are on the stock (front-left = 0,0). Defaults are mm. Unless noted, an op's feed and
-plunge (default 0 = the tool's) and the `place` fields are added by the registry.
+Positions are on the stock (front-left = 0,0). Defaults are mm. Fields not given a default here
+default to 0 (positions) or, for blocks named in §2.4, to that block's default (stepdown 1.5,
+ramp 3°, finish 0, entry auto, direction auto). An engraving op's stepdown defaults to its depth.
+The feed/plunge pairs listed are typical values (in the app they start at 0 = the tool's). The
+`place` fields are added by the registry.
 
 **facing.zigzag** (Facing): x 0, y 0, width 100, length 60, depth 0.5, stepdown 1.5, pattern
 zigzag|one-way, direction, stepover 60 %, feeds 1500/400. Rows from y to y + length, n =
@@ -351,35 +383,48 @@ and lifts to the clearance plane to return.
 **pocket.rect** (Rectangular pocket): x, y, width 60, length 40, depth 5, stepdown 1.5, pattern
 offset|spiral|zigzag, stepover 45 % (max 70), feeds 1000/300, direction, entry auto|plunge|ramp|
 helix, ramp_angle 3, finish 0. The tool-centre wall rect is inset by r. The roughing rect is inset
-by finish more. Loops are k·s in from it; cut innermost first. The entry segment runs along the
-long axis of the innermost loop. Entry auto = ramp. Helix uses rh = min(r/2, half the roughing
+by finish more. Loops are k·s in from it, for k = 0, 1, … while the loop still exists (the
+innermost may collapse to a line or a point); cut innermost first. The entry segment a→b runs along
+the long-axis centre line of the innermost loop. It is cut at full depth on every level, which
+also clears the middle the loops can't reach. Zigzag uses the same a→b for its entry. Between
+levels, `relocate` back to the entry point over the cleared floor. Entry auto = ramp. Helix uses rh = min(r/2, half the roughing
 size) and falls back to ramp ("no room for a helix") when rh < 0.1r. Offset: closed loops,
 CCW when climbing. Spiral: each loop except the last left open, running on to the next. Zigzag:
-rows then one wall loop. With finish > 0: one wall pass per depth level at the end. Errors:
+rows then one wall loop. With finish > 0, after all roughing: go down the levels again from the
+top, one wall lap per level. Errors:
 "pocket is smaller than the D tool", "finish allowance is too big for this pocket".
 
 **pocket.circle** (Circular pocket / bore): cx, cy, diameter 20, depth 5, pattern rings|spiral,
 stepover 40 %, feeds 800/300, direction, entry auto|plunge|helix, ramp 3, finish. Rw = D/2 − r
 (error if negative), R = Rw − finish. Climb inside a hole is CCW (G3). Entry auto = helix at r0 =
-min(R, r/2), or plunge if the hole equals the tool. Rings: circles stepping s out. **Spiral**: one
+min(R, r/2). When R < 0.25·r (a hole within half a radius of the tool size), a helix would need
+dozens of turns per level, so plunge straight down instead. Do this only if the tool can
+centre-cut; otherwise helix anyway and warn "hole is close to tool size: slow helix". Between
+levels, `relocate` back to (cx + r0, cy). Rings: circles stepping s out. **Spiral**: one
 continuous path of half-turn arcs. A half turn from rc (+X side) to rn (−X side) is an exact
 semicircle centred (rc − rn)/2 from the hole centre, with rn = rc + s/2. Finish with a true circle
-at R. Then the finish pass at Rw.
+at R. With finish > 0, after all levels: one lap at Rw per level, top down.
 
 **profile.rect** (Rectangle profile): x, y, width 80, length 50, side outside|inside|on, depth 6,
 feeds 1000/300, direction, entry auto|plunge|ramp, ramp_angle 5, finish, tabs_per_side 0 (0–10),
-tab_width 8, tab_height 2. Offset = ±r (outside +, inside −). Outside climb runs CW, inside
-climb CCW. Ramp along the first edge. Tabs are centred at E·(i+1)/(n+1) on each edge, each
-(tab_width/2 + r) half-long (merge any that overlap); on levels below the tab top, lift to
-the tab top across them. With finish: rough at offset ± finish, then a full-depth finish lap.
-"tab height is not less than depth; tabs ignored".
+tab_width 8, tab_height 2, + the through-stock block. Offset = ±r (outside +, inside −, on 0).
+Outside climb runs CW, inside climb CCW; "on" runs CW for climb, CCW for conventional. Ramp along
+the first edge, and on tabbed levels stop the ramp at the first tab's start. Tabs are centred at
+E·(i+1)/(n+1) on each edge of the path being cut (so the rough and finish laps each place their
+own), each (tab_width/2 + r) half-long (merge any that overlap). Tab top = bottom + tab_height,
+where bottom = top − depth (with through-stock, depth includes the breakthrough). On levels
+below the tab top: feed to the tab start at depth, feed up (plunge feed) to the tab top, cross,
+then feed back down with the plunge feed. That is a single stepdown into wood the level above
+left, the same as a plunge entry. With finish: rough at offset ± finish, then a finish lap with
+tabs. "tab height is not less than depth; tabs ignored".
 
 **slot.line** (Straight slot): x0,y0 → x1,y1 (0,0 → 50,0), depth 3, feeds 800/250, entry
 auto|plunge|ramp (auto: plunge if it can, else ramp), ramp 3. Go back and forth, one level per
-traverse.
+traverse. A zero-length slot is a plunge at the start (ramp needs length: warn and plunge).
 
 **path.arc** (Arc / circle groove): cx, cy 50,50, diameter 40 (of the tool centre), start 0,
-sweep 90 (−360…360), depth 2, feeds 800/250, entry. A ramp entry descends along the arc. For a
+sweep 90 (−360…360), depth 2, feeds 800/250, entry. A sweep of 0 cuts nothing. A ramp entry
+descends along the whole arc: there is no ramp angle; the slope is stepdown / arc length. For a
 partial arc, ramp there and come back flat, then ramp again from that end. A full ring ramps
 one lap down, then does one flat lap.
 
@@ -397,7 +442,7 @@ margin 10, align centred|from corner, the drill fields, route rows|columns|short
 **drill.boltcircle** (Bolt circle): cx, cy 50,50, circle Ø 60, count 6, start 0, span 360. A full
 circle has n gaps, an arc has n − 1 gaps with both ends drilled.
 
-**drill.grill** (Grill / vent holes): cx, cy, outline circle|ellipse|rectangle, width 60 (the circle's
+**drill.grill** (Grill / vent holes): cx, cy 50,50, outline circle|ellipse|rectangle, width 60 (the circle's
 Ø), length 40, pitch 6 (centre to centre), layout rings|sunflower|hex|square, hole Ø 3 (keeps
 hole edges inside), drill fields. Semi-axes a, b = size/2 − hole/2.
 - Rings: n = floor(min(a,b)/s). Rings are evenly spaced d = min/n ≥ s from the outline in to the
@@ -410,27 +455,37 @@ hole edges inside), drill fields. Semi-axes a, b = size/2 − hole/2.
 - Hex/square grids in serpentine rows (hex rows offset s/2, row pitch s·√3/2).
 - Always thin out holes closer than s (hash grid). Warn if pitch ≤ hole. "no holes fit; reduce
   the hole spacing".
+- Drilling never rapids lower than the retract height, and the approach to each hole follows
+  "travel between holes".
+- Edge cases: rings with n = 0 → one row of holes along the long axis (evenly spaced ≥ s). A ring
+  that collapses to a line → holes along it; to a point → one hole. Sunflower's covering disk
+  radius = a for a circle, max(a,b) for an ellipse, √(a²+b²) for a rectangle. N steps by
+  max(1, est/120). "Thinning ≤ 5 %" compares the holes kept with the holes inside the outline
+  before thinning. Ring and sunflower layouts are drilled nearest-first.
 
 **pocket.counterbore** (Counterbore): points "20,20; 60,20", cb Ø 11, cb depth 6.5, hole Ø 6.6, total
-depth 15, stepdown, pattern, stepover, feeds 600/200, direction, entry, ramp, finish (M6 socket
-head defaults). At each point: a circular pocket for the counterbore, then the hole as a circular
+depth 15, stepdown 1.5, pattern spiral, stepover 40 %, feeds 600/200, direction, entry auto,
+ramp 3, finish 0 (M6 socket head defaults; no through-stock block). At each point: a circular pocket for the counterbore, then the hole as a circular
 pocket from the counterbore floor. Errors if hole ≥ cb or total ≤ cb depth.
 
-**engrave.bezel** (Dial / bezel ticks): cx, cy, inner radius 30, start 90, sweep −360 (negative =
+**engrave.bezel** (Dial / bezel ticks): cx, cy 50,50, inner radius 30, start 90, sweep −360 (negative =
 clockwise), divisions 60, long tick every 5, short 3, long 6, outward on, depth 0.3, stepdown 0.3,
 feeds 600/150. An open scale gets a mark at both ends. Alternate the cut direction tick to tick.
 
 **engrave.ruler** (Ruler scale): x, y 10,10, length 100, spacing 1 (0.0625 for 1/16"), axis X|Y,
-mid tick every 5 (0 = none), long every 10, lengths 2.5 / 4 / 6, baseline off, depth 0.3. Ticks
-hang toward +Y (or +X).
+mid tick every 5 (0 = none), long every 10, short/mid/long tick lengths 2.5 / 4 / 6, baseline
+off, depth 0.3, stepdown 0.3. Ticks hang toward +Y (or +X).
 
 **test.grid** (Test pattern): x, y, width 100, length 100, pattern grid|rings|spider, spacing 10,
-spokes 8, depth 0.2, feeds 1000/200. Grid lines alternate direction. Rings are concentric full
-circles. Spider is rings + spokes.
+spokes 8, depth 0.2, stepdown 0.2, feeds 1000/200. Grid lines alternate direction. Rings are
+concentric full circles round the area's centre, radius s, 2s, … up to min(width, length)/2 −
+s. Spider is rings + spokes from the centre to min(width, length)/2.
 
 **surface.dome** (Dome / dish): cx, cy 50,50, diameter 60, height 3 (centre vs edge), shape
 dome|dish, tip flat|ball, stepdown 1.5, rough stepover 40 %, finish stepover 8 %, allowance 0.3,
-feeds 1200/300, direction. Sphere radius Rs = (a² + h²)/(2h). The tool-tip height z(ρ) at
+feeds 1200/300, direction. The `tip` field (not the tool's type) decides the geometry. If it
+says ball but the step's tool isn't a ball, use flat and warn ("Bit end is ball but Tn is a flat
+end mill: computed as flat"), because the other way round gouges. Sphere radius Rs = (a² + h²)/(2h). The tool-tip height z(ρ) at
 tool-centre radius ρ must be gouge-free:
 - dome, ball: √((Rs+r)² − ρ²) − Rs − r; dome, flat: zs(max(0, ρ − r)); tool reach a − r.
 - dish, ball: Rs − h − √((Rs−r)² − ρ²) − r, kept clear of the rim edge, reach min(a − r, a(Rs−r)/Rs),
@@ -771,17 +826,20 @@ a phone on a base, a speaker cabinet, …).
 
 ## 8. Self-test (built into the page)
 
-Add a **Self-test** button in the Machine (gear) section. It runs every op with its defaults (and
-a demo picture / built-in ornament where an op needs one) on a scratch job, using a suitable tool
-(V-bit 60° for V ops and 90° for the mitre box, ball for finishing, 3.175 flat for the stands),
-and reports pass/fail per op:
+Add a **Self-test** button in the Machine (gear) section. The checker lives in `sim/check.py`,
+called through `api.selftest_op_json(op_id)`. It runs every op with its defaults (and a demo
+picture / built-in ornament where an op needs one) on a scratch job, using a suitable tool (V-bit
+60° for V ops and 90° for the mitre box, ball for relief finishing, 3.175 flat for the stands, a
+6.35 flat for everything else including the dome), and reports pass/fail per op:
 1. `ok` and non-empty G-code, no `NaN`/`Infinity`/`-0`.
-2. The G-code parses back into moves. Every G1/G2/G3 has an F in effect. No G0 below
-   top + clearance except onto a cleared spot (track the deepest Z cut at each 1 mm cell and
-   allow it there), and no arc over 180°.
+2. The G-code parses back into moves. Every G1/G2/G3 has an F in effect, and no arc is over
+   180°. No G0 goes into material: keep a 0.5 mm grid of the deepest Z cut so far, stamping each
+   feed with the **tool's footprint** (radius − 0.5 mm, so a plunge clears the cells round it).
+   A rapid ending below top + 0.05 mm must end above what that grid says is cut there (+0.05).
 3. Starts and ends at safe Z. For ops with a plain `depth` field, the deepest feed is within
    0.01 mm of top − depth (through-stock: stock + breakthrough).
-4. A step deleted with ✕ is gone with no dialog. New job → the Stock tab is active.
+4. A step deleted with ✕ is gone with no dialog. New job → the Stock tab is active. Run this UI
+   check on a saved copy of the user's job, and put their job back afterwards.
 
 Also check by hand: the Sim view shows no red gouges for any op's defaults.
 
