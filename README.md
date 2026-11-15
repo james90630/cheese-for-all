@@ -1,62 +1,76 @@
 # 🧀 Cheese for All
 
-**One prompt that builds Cheese Shop**, a free CNC CAM program in a single HTML file, with any
-recent Claude, on any machine.
+**Cheese Shop** is a free program for CNC wood routers. You tell it the size of your wood, which
+bits you have, and what you want to cut. It shows you the cut on screen and makes the file
+(G-code) your machine runs. It works in your web browser and needs no installation.
 
-Cheese Shop takes your stock, your bits and a list of operations (pockets, profiles, drilling,
-engraving, V-carving, image reliefs, box panels, phone and speaker stands, speaker cabinets…),
-shows the toolpaths in a simulated cut, and writes G-code for GRBL, FluidNC or LinuxCNC. It needs
-no installation: the toolpath library is Python running in the browser.
+You can get it two ways. Pick one.
 
-## Get the full Cheese Shop
+---
 
-If you just want the finished app, it's on GitHub: **https://github.com/james90630**. Open
-the **[cheeseshop](https://github.com/james90630/cheeseshop)** repo and download
-`cheeseshop.html`. That's the whole program; double-click it.
+## Way 1: just download it (easiest)
 
-This repo is for people who would rather **build their own** from a spec, adapt it, or learn how
-it works.
+1. Go to **https://github.com/james90630/cheeseshop**
+2. Click the file named **cheeseshop.html**, then click the **download** button (the arrow
+   pointing down, top right of the file).
+3. Double-click the downloaded file. It opens in your web browser. That's it.
 
-## Use the prompt
+The first time, it needs the internet for about a minute while it loads. After that it works
+offline too.
 
-1. Open [`PROMPT.md`](PROMPT.md) and copy all of it.
-2. Paste it into Claude. The prompt works best with an agentic setup that can write files and
-   run code: **Claude Code** in an empty folder ("Build this:" + the prompt), or claude.ai with
-   code execution. It also works in chat, building piece by piece.
-3. Let it work through the build order in §9 of the prompt. It's a big app (thousands of lines),
-   so expect several rounds. If it stops partway, say "continue with the next step of §9".
-4. Open the `cheeseshop.html` it produces in Edge, Chrome or Firefox. The first load fetches
-   Python (Pyodide) from its CDN; after that the browser caches it.
+---
 
-Tips:
+## Way 2: have Claude build it for you
 
-- On a smaller or faster model, ask it to "finish and test each section of §9 before starting
-  the next", and do §6 (the big generators) one at a time.
-- Want only part of it? Name the sections: "build §1–§5 and §8 only" gives the core app with the
-  standard operations.
-- Change anything: the spec is plain English. Add your own op by describing it in the style of §5.
+1. Open Claude: the Claude app, claude.ai, or Claude Code.
+2. Copy everything in the box below. (On GitHub, the copy button is at the box's top right.)
+3. Paste it into Claude and press Enter.
 
-## Before you cut wood
+```text
+Please build me "Cheese Shop", a free woodworking CNC program that runs in a web browser.
 
-Whatever builds it, **you** run it on your machine. Read the warnings, look at the **Sim** view
-(red marks a rapid through wood), check the G-code, and air-cut a new job first (zero Z above
-the stock). The built-in **Self-test** (§8) checks every op for the basic safety rules. Run it
-after any change.
+The complete building instructions are here:
+https://raw.githubusercontent.com/james90630/cheese-for-all/main/PROMPT.md
 
-## What's in the prompt
+1. Read those instructions all the way through and follow them. Build everything they describe.
+2. I am not a programmer. Don't ask me technical questions; make sensible choices yourself.
+   Talk to me in plain, everyday words.
+3. This is a big job. Keep working until it is finished and tested. If you have to stop
+   partway, tell me to type "keep going" and carry on from where you left off.
+4. When you are done, give me one file called cheeseshop.html. If you can save files on my
+   computer, put it on my Desktop. If you can't, give it to me as a download.
+5. Then tell me in a few simple steps how to open it and make my first cut file.
+6. If you can't open the link above, tell me, and I'll paste the instructions in for you.
+```
 
-| § | Covers |
-| --- | --- |
-| 1 | Deliverable and the safety rules every toolpath must keep |
-| 2 | Python architecture: toolpath IR, parameter schema, op registry, job builder, posts, preview analysis, API |
-| 3 | Shared toolpath helpers: depth passes, ramps, helixes, tabs, ring pockets, nesting |
-| 4 | The page: look, layout, the Stock → Tools → Operations flow, preview and simulated cut |
-| 5 | The standard operations (facing, pockets, profile, slots, holes, grills, engraving, dome) |
-| 6 | The generators: V-carve and ornaments, scroll frame, image relief, box panels, V-bit mitre box, phone stand, landscape speaker stand (with an acoustic horn model), speaker enclosure |
-| 7 | Data: phone sizes, op icons |
-| 8 | Built-in self-test |
-| 9 | Build order and acceptance checklist |
+4. Wait. It takes a while. If Claude stops and says so, type **keep going** and press Enter.
+5. When it's done, double-click **cheeseshop.html** to open it.
 
-## License
+**If Claude says it can't open the link:** open
+[PROMPT.md](https://raw.githubusercontent.com/james90630/cheese-for-all/main/PROMPT.md),
+select all of the text (Ctrl+A, or Cmd+A on a Mac), copy it, and paste it into Claude.
 
-[MIT](LICENSE). Use it, change it, share it. Cheese for all.
+---
+
+## Before you cut real wood
+
+Computers make mistakes, and so does Claude. Before your first real cut:
+
+- Read any **yellow warnings** under the picture.
+- Click **Sim** above the picture. Red dots mean the machine would move fast through wood. Don't
+  run that file.
+- Do a test run in the air first: set your machine's zero a few centimetres above the wood and
+  watch it move.
+
+---
+
+<details>
+<summary>For tinkerers: what's in this repo</summary>
+
+- [`PROMPT.md`](PROMPT.md): the full building instructions (architecture, safety rules, every
+  operation, a built-in self-test, build order). Edit it to change what gets built; add your own
+  operation by describing it like the ones in §5.
+- The finished app and its source: [james90630/cheeseshop](https://github.com/james90630/cheeseshop).
+- License: [MIT](LICENSE). Use it, change it, share it. Cheese for all.
+
+</details>
