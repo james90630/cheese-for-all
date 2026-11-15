@@ -1,0 +1,6 @@
+# builds made from the prompt while trying it out
+cheeseshop.html
+*.nc
+.vscode/
+Thumbs.db
+.DS_Store

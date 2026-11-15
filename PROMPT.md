@@ -1,0 +1,806 @@
+# Build Cheese Shop: a one-file CNC CAM page
+
+You are building **Cheese Shop**, a free, offline-capable CAM program in one HTML file. The person
+picks their stock, their bits and a list of parametric operations, and gets G-code for a hobby
+CNC router (GRBL, FluidNC, LinuxCNC). The toolpath library is **Python running in the browser**
+(Pyodide), and the page around it is plain HTML/CSS/JS.
+
+This spec is complete: build everything in it. Work in the order of **§9 Build order** and
+finish each part (with its checks passing) before starting the next. Where the spec gives a
+formula, constant or default, use it exactly; where it leaves a detail open, choose the simplest
+thing that keeps the machine safe. **This program's output moves a spinning cutter through real
+wood: correctness of the G-code beats everything else.**
+
+---
+
+## 1. Deliverable and hard rules
+
+- One file, `cheeseshop.html`, that works by double-clicking it (file://) and from any web server.
+  No build step and no npm. The only network fetches allowed are Pyodide (pin an exact version
+  from `https://cdn.jsdelivr.net/pyodide/v<x.y.z>/full/pyodide.js`; the original used 0.29.5) and,
+  optionally, Google Fonts (Barlow, Barlow Condensed, JetBrains Mono) with system-font fallbacks.
+- The Python package `cheeseshop` lives in the page as `<script type="text/x-python"
+  data-path="cheeseshop/…/x.py">` blocks. At start-up they are written into Pyodide's file system
+  under `/home/pyodide/` and imported. You may `loadPackage(["numpy", "shapely"])` (both ship
+  with Pyodide); use numpy for heightmaps and shapely for polygon union/offset/difference.
+- Python runs in a **Web Worker** built at run time from the page's own text (a Blob URL that
+  `importScripts` Pyodide). Within 4 s the worker must post `{type:"alive"}`. If it doesn't (some
+  browsers lock down workers on file://), or the Worker constructor throws, run the same host
+  code on the page instead.
+- All lengths are mm internally; an inch job is still computed in mm and written with G20 by
+  the post (keep the original's simplification: **units switch only the post's header and number
+  format**, so tell the user in the Units help that inch jobs take inch numbers everywhere).
+- G-code conventions: absolute (G90), XY plane (G17), feed per minute (G94). **Z0 = top of the
+  stock**, cutting is negative Z. X0 Y0 = the work zero chosen in the Stock step. Climb milling is
+  defined for an M3 (clockwise) spindle.
+- **Safety invariants** (hold for every operation; §8's self-test checks them):
+  1. Never rapid (G0) below Z = stock top + clearance except straight down onto a spot that is
+     already cut at least that deep, or over a holding tab that is already cut flat.
+  2. Every feed move has F > 0. No NaN, no Infinity, no `-0` anywhere in the output.
+  3. Every op starts and ends at safe Z. Tool changes retract to safe Z first.
+  4. Depth passes never take more than the op's max stepdown.
+  5. Arcs (G2/G3) never sweep more than 180° in one move (avoids ambiguous arcs) and use I/J
+     relative to the start point.
+  6. A tool not marked centre-cutting is never plunged straight down by an `auto` entry:
+     ramp or helix instead.
+
+---
+
+## 2. Python architecture
+
+```text
+cheeseshop/
+  __init__.py      __version__
+  api.py           JSON in / JSON out entry points (what the page calls)
+  core/  context.py ir.py schema.py job.py paths.py
+  ops/   __init__.py (registry) _common.py _contour.py _nest.py _through.py  + one module per op
+  post/  __init__.py base.py grbl.py fluidnc.py linuxcnc.py
+  sim/   analyze.py
+```
+
+Pipeline: **params → op.generate() → Toolpath IR → post-processor → G-code**, and IR → analysis
+(preview segments, bounds, time). Ops never write G-code text.
+
+### 2.1 IR (`core/ir.py`)
+Dataclasses with a class attribute `kind`: `Rapid(x,y,z)`, `Feed(x,y,z,f)`, `Arc(x,y,z,i,j,cw,f)`
+(XY arc, optional Z change = helix; i,j = centre offset from the start), `Dwell(seconds)`,
+`ToolChange(number,name,diameter,first,shape,angle)` (shape = bit type, for the Sim preview),
+`Spindle(rpm)` (≤0 = off), `Comment(text)`. An axis value of `None` means "unchanged".
+
+`Toolpath` keeps `moves` and the current `x,y,z`:
+- `rapid(x,y,z)` / `feed(x,y,z,f)` resolve `None` axes from the current position and **skip a
+  move that goes nowhere**. `feed` raises if f ≤ 0.
+- Vertical-rapid merging: a vertical rapid that comes straight after another vertical rapid at
+  the same XY replaces it (up-then-up becomes one move, up-then-back-down-to-the-start vanishes).
+- `arc(x,y,i,j,cw,f,z=None)`, `dwell`, `comment`, `tool_change`, `spindle`, `extend(other)`
+  (appends and tracks position), `to_list()`.
+
+### 2.2 Context (`core/context.py`)
+`Tool(number, name, diameter, rpm, center_cut=True, kind="flat"|"ball"|"vbit"|"drill",
+angle=0 (V included angle), feed=1000, plunge=300)` with `.radius`.
+`Ctx(tool, units, safe_z, clearance, top=0.0, direction="climb", warnings=[], prev=[], notes=[])`
+with `warn(msg)` (deduplicated) and `note(msg)`. `prev` lists the areas earlier steps cut:
+`{"step", "name", "box": (x0,y0,x1,y1)}`, widened by their tool radius.
+
+### 2.3 Parameter schema (`core/schema.py`)
+Each op declares `PARAMS = {key: spec}`. A spec has `type`, `label`, `default`, optional `min`,
+`max`, `help`, `options` (choice), `accept` (file), `when` and `stock`.
+- Types: numeric `length feed rpm number percent angle time` (floats), `int`, `bool`, `choice`,
+  `points` ("x,y; x,y" or newline separated, or a list of pairs), `text`, `longtext`, `file`
+  (`{name, text, shapes?}`), `image` (`{name, w, h, data}`: base64 of 8-bit grey, row 0 at the top).
+- `validate(schema, raw)` fills missing or "" from the default, coerces types, enforces min/max,
+  and raises `ParamError` with the label ("Depth must be at least 0.001").
+- `when: {other_key: [values…]}`: the field only shows while every named field has one of those
+  values (the UI's job; validation still fills defaults).
+- `stock: True` marks an op's own stock-thickness field. The job overrides it with the Stock
+  thickness when that is set.
+
+### 2.4 Op registry (`ops/__init__.py`)
+Any module in `ops/` not starting with `_` and having `META`, `PARAMS` and `generate(p, ctx) ->
+Toolpath` is an op. `META = {id, name, category, description}`. Optional module attributes:
+`THICKNESS = "<param key>"` (filled from the stock thickness) and `USES_PREV = True` (re-run when
+the steps above change). On discovery every op gets **injected** at the front of its PARAMS:
+- `place` (choice "Origin": `as set, centre, bottom-left, bottom-right, top-left, top-right,
+  bottom-centre, top-centre, left-centre, right-centre`; default "as set"), `place_x`, `place_y`
+  (length, shown when place ≠ "as set"). Meaning: move the finished toolpath so that point of its
+  cut outline (cutting-move extent widened by the tool radius) lands on (Place X, Place Y).
+- Any field named `feed` or `plunge` of type feed becomes default 0, min 0, with help "0 = the
+  tool's". At build time 0 is replaced by the tool's feed (or plunge, when the label contains
+  "plunge").
+
+Shared param blocks (`ops/_common.py`):
+`depth(d)` → `depth` (length, d, min .001) + `stepdown` ("Max stepdown", 1.5, min .01);
+`feeds(f,pl)`; `stepover(d,max)` → percent of tool Ø, min 5; `DIRECTION` → choice `auto|climb|
+conventional` (auto = the job's); `RAMP` → `ramp_angle` 3° (0–30); `FINISH` → `finish` allowance 0
+("roughs this far from the wall, then one light wall pass"); `entry(*opts)` → choice
+`auto,…opts` ("auto = plunge only if the tool is center-cutting").
+`climb(p,ctx)` resolves auto. `pick_entry(p,ctx,prefer,safe)`: auto → prefer, unless prefer is
+plunge and the tool can't plunge (then safe); warn when "plunge" is forced on a non-centre-cutting
+tool.
+
+Through-stock block (`ops/_through.py`), on the drilling ops (drill points, drill grid, bolt circle,
+grill: they share the drill fields) and the rectangle profile: `through` (bool "Through stock") and
+`breakthrough` (0.5, shown when through). The op's depth field shows only while through is off.
+When through is on, the job sets depth = stock thickness + breakthrough, errors if no stock
+thickness is set, and notes "through stock: D deep (B past the bottom)".
+
+### 2.5 Job model and `build(job)` (`core/job.py`)
+Job JSON:
+```json
+{"name": "Untitled job", "units": "mm", "post": "grbl", "direction": "climb",
+ "safe_z": 5, "clearance": 1, "spinup": 2, "rapid_rate": 3000,
+ "stock_w": 0, "stock_d": 0, "stock_t": 0, "zero": "front-left",
+ "tools": {"1": {"name": "1/4 flat end mill", "diameter": 6.35, "rpm": 18000, "center_cut": true,
+                 "type": "flat", "angle": 0, "feed": 1000, "plunge": 300}},
+ "steps": [{"op": "pocket.rect", "tool": 1, "enabled": true, "params": {}}]}
+```
+`build` returns `(Toolpath, warnings)` or raises `JobError("step 2 (Rectangular pocket): …")`:
+1. Validate the tools: type in flat/ball/vbit/drill, diameter > 0, and a V-bit needs 0 < angle <
+   180. No tools: "the job has no tools". No enabled steps: "add an operation to generate G-code".
+2. Rapid to safe Z. Then for each enabled step: look up the op and tool, then validate the params.
+   Fill tool feeds for 0 fields, the stock thickness into `THICKNESS`, and the through-stock depth.
+3. On a tool change: spindle off (if one was running), safe Z, `ToolChange(first=…)`, spindle on
+   at the tool's rpm, dwell `spinup` s.
+4. `Comment("n: Op name with Tn")`, generate with a fresh `Ctx(prev=areas so far)`, apply Origin
+   placement, retract to safe Z.
+5. **Cache** each generated step in a dict (max 48 entries, FIFO). The key is the hash of the JSON
+   of [op id, params, tool fields, safe_z, clearance, direction, and `areas` only if the op has
+   USES_PREV]. An edit to one step regenerates only that step.
+6. **Bit check**: warn "`label`: Tn is a V-bit; this operation expects a flat end mill" when the
+   tool type isn't allowed. Allowed types: V-carve, Scroll frame, V-bit mitre box: vbit. Image
+   relief: flat/ball/vbit. Dome, Landscape stand: flat/ball. Bezel, Ruler, Test pattern: any. Arc,
+   Slot: flat/ball/vbit. Drill ops: flat/drill. Everything else: flat.
+7. **Overlap check**: rasterise each step's cutting moves (below top − 0.05) into 2 mm cells.
+   If two steps of *different* ops share > 20 cells and > 2 % of the smaller one's cells, or ≥ 3
+   cells and ≥ 50 % of it, warn "`label` cuts where `other label` already cut (about N mm²): check
+   the positions if that isn't meant".
+8. After the last step: spindle off. **Work zero**: unless zero is front-left, shift every XY by
+   the zero point on the stock (centre / back-left / front-right / back-right; this needs stock
+   W and D, otherwise error "work zero 'centre' needs the stock width and depth"). Op coordinates
+   are always measured from the stock's front-left corner; the zero only moves the G-code.
+9. Attach `tp.notes` (the steps' notes, prefixed with the step number) and `tp.spans` (for each step,
+   its cache key and move range), so the post and the analysis can cache per step too.
+
+### 2.6 Post-processors (`post/`)
+`Post(units, safe_z)`: numbers with 3 decimals (mm) or 4 (in), trailing zeros stripped, never
+"-0". Comments in parentheses, with any ( ) inside the text turned into [ ].
+- Header: `(title)`, `(post: Label, units: mm)`, `G90 G94 G17`, `G21` or `G20`.
+- Moves: modal suppression. Only changed axes are written. A move with no changed axis is
+  dropped. F is written only when it changes. Arcs always write X Y (and Z if it changed), I J.
+- First tool: `(Load tool T1 name D6.35)`. Later tools: `M5`, `G0 Z<safe>`, `(Change to T2 …, then
+  resume)`, `M0`, and forget the known Z (the operator may touch off).
+- Spindle `M3 S<rpm>` / `M5`. Dwell `G4 P<s>`. Footer `M5`, `G0 Z<safe>`, program end.
+- Dialects: **grbl** (GRBL 1.1, M2), **fluidnc** (same), **fluidnc_m6** (tool change =
+  comment + `Tn M6`), **linuxcnc** (`%` first and last, `G40 G49 G80` after the header,
+  `Tn M6` + `G43 Hn`, `M30`).
+- With a cache and `tp.spans`, emit each step from a fresh modal state and keep its text, so an
+  unchanged step's G-code is reused.
+
+### 2.7 Analysis (`sim/analyze.py`)
+Walk the IR from an unknown start position. Moves before X, Y and Z are all known are skipped.
+Arcs become points every 6°, with Z interpolated. Output:
+`segments: [{k: "r"|"f", t: [tool Ø, type, angle], p: [x,y,z,x,y,z,…]}]` (a new segment
+whenever the kind or tool changes; points rounded to 4 dp), `bounds` (all moves), `cut_bounds`
+(feeds only), `time_s` = (feed distance / F + rapid distance / rapid_rate) · 60 + dwells,
+`feed_distance`. Cache per step like the post.
+
+### 2.8 API (`api.py`)
+- `list_ops_json()` → `{version, ops: [{…META, params}], posts: [{name, label}]}`, with ops
+  sorted by category then id.
+- `run_job_json(job_json, post)`: if the input equals the last call's, return the last answer.
+  Otherwise build, post and analyse. Add a machine-limits warning if `job.machine` = {x:[lo,hi],…}
+  is set, and add the **stock warnings** below. Return
+  `{ok, gcode, lines, warnings, notes, segments, bounds, cut_bounds, time_s, feed_distance}` or
+  `{ok:false, error}`.
+- **Stock warnings** (silent while the size or thickness isn't set). The stock rectangle in machine
+  coordinates is (−zx, −zy, W−zx, D−zy). Warn "cuts run up to N mm off the W x D stock (X a to
+  b, Y c to d): check the positions or the stock size" when the cut_bounds pass it by more than
+  (largest tool radius + 1.5 mm); outlines and facing run a radius plus 1 mm past an edge on
+  purpose. Warn "cuts reach Z−z, N mm below the T mm stock: into the spoilboard" when the deepest
+  feed is more than T + 2 below the top.
+
+---
+
+## 3. Shared toolpath helpers (`core/paths.py`, `ops/_contour.py`, `ops/_nest.py`)
+
+- `z_levels(top, depth, stepdown)`: n = ceil(depth/stepdown) **equal** passes ending exactly at
+  top − depth. depth ≤ 0 → ParamError.
+- `approach(tp, ctx, x, y, plunge)`: safe Z → over XY → top + clearance (rapid) → feed to top.
+- `ramp_entry(tp, a, b, z_from, z_to, angle, feed, plunge)`: zig-zag between a and b, dropping
+  L·tan(angle) per traverse, and end back at a. With angle 0 or no length, plunge (warn "no room to
+  ramp; plunging (needs a center-cutting end mill)" when a ramp was wanted).
+- `relocate(tp, ctx, x, y, floor, plunge)`: move over a floor already cut to `floor`: up 0.5 above
+  it (no higher than the clearance plane), rapid across, then feed back down. Pockets use it to
+  return to their entry point between levels instead of feeding through cleared air.
+- `rect_corners(x0,y0,x1,y1, ccw)`: closed corner list (ccw: BL→BR→TR→TL→BL; else BL→TL→TR→BR).
+- `full_circle` = two half arcs starting at (cx+r, cy), optional helix Z. `arc_by_angle(cx,cy,r,
+  a0, sweep, f, z_end)`: pieces of ≤ 180°, + = CCW, with Z evenly descending when z_end is given.
+  `helix_down(cx,cy,rh,z_from,z_to,angle,cw,f)`: pitch = 2π·rh·tan(max(angle, 0.5°)), whole
+  turns down, then one flat turn.
+- `engrave_segments(tp, ctx, segs, depth, stepdown, feed, plunge)`: for each line, go to its start,
+  rapid to the clearance plane, feed to the top, then for each level plunge and cut, alternating
+  direction. Lift to the clearance plane between lines.
+- Closed shapes (`_contour.py`, chords ≤ 0.6 mm): `circle`, `ellipse(cx,cy,a,b,off)` (a normal
+  offset, so it is the tool-centre path), `rrect(x0,y0,x1,y1,rc)`. `Loop(pts)` walks a closed
+  polyline by arc length.
+- `cut_loop(tp, ctx, pts, depth, stepdown, feed, plunge, ramp=4°, tabs=0, tab_w, tab_h,
+  floor=0)`: cuts a closed tool-centre path from a surface already at `floor` below the top.
+  Each level ramps down over the first rl = min(L/3, step/tan(ramp)) of the loop (which also
+  clears the last level's wedge), then runs the rest of the lap. Tabs are spread evenly over L − rl,
+  each (tab_w + tool Ø) long on the path. On levels below the tab top, feed up onto the tab, and
+  once the tab top has been cut flat, hop over it with a rapid. End by re-running the ramp
+  stretch flat.
+- `ring_pocket(tp, ctx, path_at(d), r_in, r_out, depth, stepdown, step, …)`: clears the band
+  between two offsets of a shape. On each level: a helical drop round the inner ring, a flat lap,
+  then rings outward at most `step` apart.
+- `peck(tp, ctx, pts, depth, peck, plunge, retract=1)`.
+- `nest(panels, sheetW, sheetH, margin, gap, kerf)` (**MaxRects**, best short-side fit,
+  quarter turns allowed, biggest first). Each panel takes its size + 2·kerf + gap. Split the
+  free rectangles each placement overlaps and drop any contained in another. Raise "the panels
+  don't all fit on the W x H sheet (no room for the X panel, a x b): use a bigger sheet or cut
+  fewer panels per job". Then `travel_order` (nearest panel first from the origin).
+- `reverse_loops(tp, plunge, top)`: run every closed lap the other way (climb ↔ conventional),
+  for generators that only cut one way. A rapid that would now step down off a tab becomes a
+  plunge feed.
+
+---
+
+## 4. The page (HTML/CSS/JS)
+
+### 4.1 Look
+Black and gold. Tokens:
+`--bg #050505; --panel #0b0b0b; --field #111; --line rgba(214,170,74,.22); --line-strong
+rgba(214,170,74,.5); --gold #d9ab4a; --gold-hi #f6e08a; --gold-lo #9c7224; --gold-grad
+linear-gradient(135deg,#f6e08a,#d9ab4a 38%,#f1d27a 62%,#9c7224); --run #2ecc8f; --stop #e5484d;
+--text #e4e4e4; --muted #8c8c8c`. UI font Barlow 15 px, labels Barlow Condensed (uppercase section
+heads in gold), numbers and G-code JetBrains Mono. A 🧀 emoji favicon (SVG data URI). Icons are
+small inline SVG strokes (24×24 viewBox, 1.8 stroke, round caps), one per op.
+
+### 4.2 Layout
+A header bar: "Cheese Shop" in the gold gradient, icon buttons New / Import (.json) / Export
+(.json), and a status dot + text on the right (gold pulsing "Loading Python" → green "Ready",
+"Working…" while a run is in flight, red "Python failed to load").
+Main grid (container queries on the shell):
+- ≥ 900 px: a 400 px Job pane on the left, Preview (3fr) over G-code (2fr) on the right.
+- 600–899 px: a 76 px icon rail (Job / Preview / G-code) + one pane.
+- < 600 px: bottom tab bar + one pane. Respect safe-area insets.
+
+### 4.3 Job pane: a three-step flow
+A row of four tab buttons: **1 Stock**, **2 Tools N**, **3 Operations N**, and a small gear button
+(no label, tooltip "Machine: …"). A job with no steps opens on Stock, one with steps on
+Operations. New job → Stock. An imported job uses the same rule.
+
+**1 Stock** (the first thing the user does): a one-line explanation ("The block you are cutting.
+Its size places the work zero, draws the stock in the preview and warns when a cut runs off it;
+its thickness fills every operation that asks for one."), Job name, Width (X), Depth (Y),
+Thickness (0 = not set), Work zero (segmented: Front-left, Centre, Back-left, Front-right,
+Back-right), "Z0 = the top of the stock.", and a gold **Next: tools →** button.
+
+**2 Tools**: one row per tool: `T#`, name, Ø, rpm, a centre-cutting toggle ("can plunge"), and
+delete (refused with a message if a step uses it). A second row: type (Flat / Ball / V-bit / Drill),
+the V angle (only for V-bit), F and Fz (used by ops whose feed is 0). "Add tool" (next number, 3.175
+mm flat). **Next: operations →**.
+
+**3 Operations**: a 3-column grid of op buttons (icon + name, description as tooltip). If the stock
+size isn't set, show a hint line with a small **Stock** button. Then the steps, each a
+collapsible card. Header: number, op icon, name, a tool picker (T1 T2…), and buttons: skip/include
+(eye), up, down, duplicate, reset to defaults, delete ✕. **The ✕ deletes the step immediately,
+with no confirmation dialog.** Clicking the header toggles the body. A newly added step opens,
+and others close. The body is the op's fields in a 3-column grid, rendered from the schema:
+- numbers: `<input type=number step=any|1 min max inputmode=decimal>`, with a muted unit after the
+  label (mm or in, mm/min or in/min, rpm, %, °, s);
+- bool: an On/Off segmented pair; choice: segmented buttons, or a `<select>` when there are more
+  than 8 options; points/longtext: a textarea; text: an input;
+- file/image: a Load button + name/size info + remove ✕. A file is stored as `{name, text}`; an SVG
+  file is also parsed **on the page** into shapes (`shapes`), since a worker has no DOMParser. An
+  image is drawn onto white, scaled to at most 600 px on its longer side, turned into
+  luminance (0.2126 R + 0.7152 G + 0.0722 B) and stored as base64 grey.
+- fields whose `when` isn't met are hidden. Re-render when a select changes.
+- `stock: true` fields show the Setup value, labelled "(Setup)", and editing them edits the
+  job's stock thickness.
+
+Editing: focusing a field selects its text. Clearing it and leaving restores the old value; Esc
+restores it; Enter commits. **Per-op memory**: the last params and tool used for each op are kept
+in localStorage (`cheeseshop.opmem.v1`, without file/image fields), and a new step starts from
+them. Reset to defaults clears them.
+
+**Machine (gear)**: post (segmented GRBL / FluidNC / FluidNC M6 / LinuxCNC), Units (mm / in), Cut
+direction (Climb / Conventional, with the tooltip "Climb: better finish, needs a rigid machine
+with no backlash. Conventional: safer on belt-driven or loose machines."), Safe Z, Clearance
+("above stock top"), Rapid ("for time estimates").
+
+### 4.4 Running
+Every edit saves the job to localStorage (`cheeseshop.job.v1`; if that fails, show "This job is
+too big for the browser to keep (or storage is off): use Export to save it"). It then schedules a
+run after max(200 ms, 1.5 × the last run time) capped at 1500 ms. Only one run is in flight at a
+time: an edit during a run is queued, and only the newest result is shown. The worker returns
+segment points as **Float32Array**s, transferred rather than copied.
+
+### 4.5 Output
+- Messages under the preview: notes (muted), warnings (gold), error (red, and the canvas is
+  dimmed). Stats: Lines, Cycle time (~3m 20s), X / Y / Z cut ranges.
+- G-code pane: copy (clipboard, or select the text as a fallback) and a gold **.nc** download
+  named from the job. It shows the first 6000 lines ("(… N more lines in the download)").
+  Comments are greyed and `M0` lines gold.
+- Preview canvas (HiDPI). Modes **Top / Side / Sim**, zoom −, +, Fit (also on double-click), wheel
+  zoom at the cursor, drag to pan, pinch zoom. Auto-fit until the user moves the view. Draw: a
+  faint grid at a "nice" step labelled bottom-left; origin axes X/Y (or X/Z in Side); the
+  **stock** as a dashed gold rectangle with a faint fill and a label "stock 200 × 100 × 19" (Top),
+  or its thickness band 0…−T (Side). Fit includes the stock. Rapids are drawn dashed and dim,
+  as one path. Feeds use 8 depth bands, deeper = brighter gold, one path per band. A
+  plunge from the top that has no XY movement draws a small circle (a drilled hole).
+- **Sim** mode: a heightmap over the cut bounds (+ the largest tool radius + 2 mm), cell =
+  max(0.08 mm, span/700). Stamp every feed sample (every 0.8 cell) with its tool's shape: flat
+  0, ball R − √(R² − r²), V r / tan(angle/2). Shade it with a top-left light and darker for
+  depth, in wood tones (214, 170, 106). Mark in red every rapid that passes below the surface
+  already cut ("N rapid gouges (red)"). Caption: "simulated cut · deepest D mm".
+
+---
+
+## 5. Operations: the standard library
+
+Positions are on the stock (front-left = 0,0). Defaults are mm. Unless noted, an op's feed and
+plunge (default 0 = the tool's) and the `place` fields are added by the registry.
+
+**facing.zigzag** (Facing): x 0, y 0, width 100, length 60, depth 0.5, stepdown 1.5, pattern
+zigzag|one-way, direction, stepover 60 %, feeds 1500/400. Rows from y to y + length, n =
+ceil(L/s)+1 evenly spaced. X runs from x − r − 1 to x + w + r + 1 (starts and ends off the stock).
+Zigzag cuts both ways. One-way cuts every row the same way (climb = −X, since the rows step +Y)
+and lifts to the clearance plane to return.
+
+**pocket.rect** (Rectangular pocket): x, y, width 60, length 40, depth 5, stepdown 1.5, pattern
+offset|spiral|zigzag, stepover 45 % (max 70), feeds 1000/300, direction, entry auto|plunge|ramp|
+helix, ramp_angle 3, finish 0. The tool-centre wall rect is inset by r. The roughing rect is inset
+by finish more. Loops are k·s in from it; cut innermost first. The entry segment runs along the
+long axis of the innermost loop. Entry auto = ramp. Helix uses rh = min(r/2, half the roughing
+size) and falls back to ramp ("no room for a helix") when rh < 0.1r. Offset: closed loops,
+CCW when climbing. Spiral: each loop except the last left open, running on to the next. Zigzag:
+rows then one wall loop. With finish > 0: one wall pass per depth level at the end. Errors:
+"pocket is smaller than the D tool", "finish allowance is too big for this pocket".
+
+**pocket.circle** (Circular pocket / bore): cx, cy, diameter 20, depth 5, pattern rings|spiral,
+stepover 40 %, feeds 800/300, direction, entry auto|plunge|helix, ramp 3, finish. Rw = D/2 − r
+(error if negative), R = Rw − finish. Climb inside a hole is CCW (G3). Entry auto = helix at r0 =
+min(R, r/2), or plunge if the hole equals the tool. Rings: circles stepping s out. **Spiral**: one
+continuous path of half-turn arcs. A half turn from rc (+X side) to rn (−X side) is an exact
+semicircle centred (rc − rn)/2 from the hole centre, with rn = rc + s/2. Finish with a true circle
+at R. Then the finish pass at Rw.
+
+**profile.rect** (Rectangle profile): x, y, width 80, length 50, side outside|inside|on, depth 6,
+feeds 1000/300, direction, entry auto|plunge|ramp, ramp_angle 5, finish, tabs_per_side 0 (0–10),
+tab_width 8, tab_height 2. Offset = ±r (outside +, inside −). Outside climb runs CW, inside
+climb CCW. Ramp along the first edge. Tabs are centred at E·(i+1)/(n+1) on each edge, each
+(tab_width/2 + r) half-long (merge any that overlap); on levels below the tab top, lift to
+the tab top across them. With finish: rough at offset ± finish, then a full-depth finish lap.
+"tab height is not less than depth; tabs ignored".
+
+**slot.line** (Straight slot): x0,y0 → x1,y1 (0,0 → 50,0), depth 3, feeds 800/250, entry
+auto|plunge|ramp (auto: plunge if it can, else ramp), ramp 3. Go back and forth, one level per
+traverse.
+
+**path.arc** (Arc / circle groove): cx, cy 50,50, diameter 40 (of the tool centre), start 0,
+sweep 90 (−360…360), depth 2, feeds 800/250, entry. A ramp entry descends along the arc. For a
+partial arc, ramp there and come back flat, then ramp again from that end. A full ring ramps
+one lap down, then does one flat lap.
+
+**drill.points** (Drill holes): points "10,10; 50,10; 90,10", through-stock block, "Total depth"
+10, peck 0 (0 = none), retract 2 (above the top), dwell 0, feed 150 (plunge feed), travel between
+holes "safe Z" | "retract height" (quicker, "only if no clamps or screws stand above the work"),
+order "shortest path" (default: nearest neighbour from the hole nearest the origin, then 2-opt)
+| "as listed". Pecks rapid back to the retract height, then down to 0.5 above the last depth.
+Plain G0/G1, no canned cycles, so it runs on GRBL.
+
+**drill.grid** (Drill grid): area corner x,y, width 100, length 100, spacing_x 20, spacing_y 20,
+margin 10, align centred|from corner, the drill fields, route rows|columns|shortest path
+(serpentine rows or columns). Error "the margins are larger than the area".
+
+**drill.boltcircle** (Bolt circle): cx, cy 50,50, circle Ø 60, count 6, start 0, span 360. A full
+circle has n gaps, an arc has n − 1 gaps with both ends drilled.
+
+**drill.grill** (Grill / vent holes): cx, cy, outline circle|ellipse|rectangle, width 60 (the circle's
+Ø), length 40, pitch 6 (centre to centre), layout rings|sunflower|hex|square, hole Ø 3 (keeps
+hole edges inside), drill fields. Semi-axes a, b = size/2 − hole/2.
+- Rings: n = floor(min(a,b)/s). Rings are evenly spaced d = min/n ≥ s from the outline in to the
+  centre. Each ring's holes are evenly spaced by arc length with every chord ≥ s; odd rings get a
+  half-step phase. A rectangle ring is its corners plus evenly divided sides. Drill each ring
+  starting nearest the last hole.
+- Sunflower: one ring on the outline, and inside it (inset by s) a Vogel spiral (r =
+  R·√((k+.5)/N), angle k·137.508°) over a covering disk, clipped. Pick the N in 0.5–1.3× (area/s²)
+  that keeps the most holes while thinning removes ≤ 5 %. Drill nearest-first.
+- Hex/square grids in serpentine rows (hex rows offset s/2, row pitch s·√3/2).
+- Always thin out holes closer than s (hash grid). Warn if pitch ≤ hole. "no holes fit; reduce
+  the hole spacing".
+
+**pocket.counterbore** (Counterbore): points "20,20; 60,20", cb Ø 11, cb depth 6.5, hole Ø 6.6, total
+depth 15, stepdown, pattern, stepover, feeds 600/200, direction, entry, ramp, finish (M6 socket
+head defaults). At each point: a circular pocket for the counterbore, then the hole as a circular
+pocket from the counterbore floor. Errors if hole ≥ cb or total ≤ cb depth.
+
+**engrave.bezel** (Dial / bezel ticks): cx, cy, inner radius 30, start 90, sweep −360 (negative =
+clockwise), divisions 60, long tick every 5, short 3, long 6, outward on, depth 0.3, stepdown 0.3,
+feeds 600/150. An open scale gets a mark at both ends. Alternate the cut direction tick to tick.
+
+**engrave.ruler** (Ruler scale): x, y 10,10, length 100, spacing 1 (0.0625 for 1/16"), axis X|Y,
+mid tick every 5 (0 = none), long every 10, lengths 2.5 / 4 / 6, baseline off, depth 0.3. Ticks
+hang toward +Y (or +X).
+
+**test.grid** (Test pattern): x, y, width 100, length 100, pattern grid|rings|spider, spacing 10,
+spokes 8, depth 0.2, feeds 1000/200. Grid lines alternate direction. Rings are concentric full
+circles. Spider is rings + spokes.
+
+**surface.dome** (Dome / dish): cx, cy 50,50, diameter 60, height 3 (centre vs edge), shape
+dome|dish, tip flat|ball, stepdown 1.5, rough stepover 40 %, finish stepover 8 %, allowance 0.3,
+feeds 1200/300, direction. Sphere radius Rs = (a² + h²)/(2h). The tool-tip height z(ρ) at
+tool-centre radius ρ must be gouge-free:
+- dome, ball: √((Rs+r)² − ρ²) − Rs − r; dome, flat: zs(max(0, ρ − r)); tool reach a − r.
+- dish, ball: Rs − h − √((Rs−r)² − ρ²) − r, kept clear of the rim edge, reach min(a − r, a(Rs−r)/Rs),
+  and error if Rs ≤ r; dish, flat: zs(min(a, ρ + r)).
+
+Roughing: one spiral per layer, never below the layer or the surface + allowance. Finishing: a fine
+spiral on the surface. A spiral is a chain of half-turn semicircles (as in the circular pocket),
+each cut in 12 pieces of 15° with Z taken from each piece end's true radius, so the bit never
+drops ahead of the surface. A dome starts at the centre and works out (no plunge); a dish starts
+at the edge and works in, warning if the tool can't centre-cut.
+
+---
+
+## 6. Operations: the generators
+
+These are larger. Each one writes notes (shown above the G-code) explaining what it designed.
+
+### 6.1 V-carve (`vcarve.design`, Engraving) and its engine
+Params: source file|volute|cscroll|sscroll|acanthus|heart|corner|fleur|rosette; file (SVG/DXF);
+cx, cy 100,100; fit width 0 (= natural size); rotate; mirror; ornament size 100, weight 1 (0.4–2.5),
+curl 1 (0.5–1.6), count 0 (lobes/petals); mode auto|vcarve|engrave (auto: art made only of strokes
+is engraved on the line, filled shapes are V-carved); angle 0 (= the tool's; error "set the V-bit
+angle here, or make Tn a V-bit"); tip flat Ø 0; max depth 5; pass depth 0 (= one pass); line
+engrave depth 1; clear flat areas off; clearing stepover 10 %; path resolution 0.1; feeds 1500/500.
+
+**Engine** (tanH = tan(angle/2), tipR = tip/2, depth(r) = −(r − tipR)/tanH for r > tipR else 0,
+rmax = tipR + maxDepth·tanH):
+1. Region = union of the closed rings (even-odd within a source, nonzero across sources). Orient
+   outer rings CCW and holes CW.
+2. For every boundary sample (segments split ≤ res), shoot along the inward normal and find the
+   radius of the **largest inscribed circle tangent there**, clipped to rmax. Use a uniform-grid
+   segment index, and test each nearby segment's interior (the tangent-circle formula) and its
+   start vertex (r = |w|²/(2 w·n)). At reflex vertices sweep the normal through the corner. The
+   tool point is P + r·n with Z = depth(r): the tool follows the medial axis and rises into
+   corners.
+3. Split a ring's path wherever a straight move between neighbouring centres would leave the
+   region (check midpoints against the distance to the boundary, tolerance 0.01 + 0.03r).
+4. Open paths and engrave lines become grooves at the groove depth. With flat clearing, add
+   inward offsets of the region at max depth (from rmax + k·step).
+5. Order the cuts by greedy nearest neighbour (open ones may run reversed). Expand pass depths:
+   each cut takes successive passes floored at −k·pass before moving on. Simplify within 0.005
+   mm. Use the plunge feed for steep down moves.
+6. Warn when the bit's full-depth width 2·rmax is wider than the step tool. Note "name: W x H mm,
+   mode, deepest D mm, N paths".
+
+**SVG import**: path (M L H V C S Q T A Z, relative and absolute), rect (rounded), circle,
+ellipse, line, polyline, polygon, use, nested g with transforms (matrix, translate, scale,
+rotate, skewX, skewY), units (mm, cm, in, pt, pc, px = 1/96 in). A shape with fill none and a
+stroke is an open/engrave line. Y is flipped to Y-up. **DXF**: LINE, LWPOLYLINE/POLYLINE (bulge
+arcs), CIRCLE, ARC, ELLIPSE, SPLINE (B-spline eval), INSERT of blocks; closed-ness from flags.
+
+**Ornaments** (unit size, then unioned, centred and scaled so the larger side = size):
+- `volute(c, R0, turns, q, dir, phase)`: a log spiral, r = R0·q^(θ/2π).
+- `stroke(centreline, widths)`: a variable-width outline + round caps.
+- `scroll`: a tapered Bézier stem into a volute ending in an "eye" disc; width ∝ the volute
+  radius, clamped to 0.85 × the local curvature diameter.
+- `doubleScroll`: two volutes joined by a bulging stem (C and S scrolls).
+- `leaf(len, width, lobes, bend, vein, skew, full)`: half-width W/2·sin(π u^skew)^full, with
+  lobes cut by 1 − depth·(1−frac)^2.2, minus a tapering vein and side veins.
+
+Catalogue (curl c, weight w):
+- C-scroll: volutes at (∓0.36, 0), R0 0.2, 1.3c turns, q 0.42, wMax 0.075w, bulge 0.35.
+- S-scroll: volutes at (−.42, −.1) / (.42, .1), phases ±π/2, bulge 0.45.
+- Volute scroll: from (−.7, −.05) into a volute at (.3, .12), R0 .3, 1.6c turns, wMax .11w.
+- Acanthus: a lobed leaf (width .42√w, 5 lobes) + a curled tip scroll.
+- Heart: a scroll and its mirror + a drop leaf.
+- Corner flourish: an arm scroll + a sub-scroll, mirrored about y = x, + a small acanthus at
+  −45° + a dot.
+- Fleur-de-lis: a centre leaf, side scrolls (mirrored), low scrolls, a band, a tail.
+- Rosette: n petals (default 8) at radius .3, rings at .25/.19, a centre dot .11.
+
+### 6.2 Scroll frame (`frame.scroll`, Engraving, USES_PREV)
+A carved border round the step above (its `ctx.prev` box), round everything above, or round a
+typed rectangle. Params: around step above|all steps above|rectangle (+x, y, width 150, height
+100), margin 6, band 20, motif greek key|guilloche|running dog|vine|egg and dart|bead and
+reel|rope|S-scroll chain|lines only, corner flourish|fleur|rosette|block|none, lines
+both|inner|outer|none, repeat size 100 % (40–250), corner size 100 % of the band, cut
+V-carve|engrave, angle, max depth 3, engrave depth 0.6, stroke weight 0 (auto ≈ 7 % of the
+motif height), line weight 0 (auto 6 % of band), ornament weight 100 %, tip, pass depth, res 0.1,
+feeds 1500/500.
+
+Each side is a strip (u along the side, v across from the inner edge to the outer). The four strips
+run anticlockwise, so motifs read the same way round. Every side gets a **whole number** of
+repeats, n = round(L / (ratio·h·scale)), stretched to fit. Motifs return centre lines (thickened
+by the weight) and filled shapes:
+- greek key: a 4×3 running key, ratio 4/3.
+- guilloche: two interlaced cosines with over-under gaps and eye dots, ratio 1.8.
+- running dog: Vitruvian waves curling into spirals, ratio 1.5.
+- vine: a sine stem + tendril spirals + lens leaves, ratio 2.
+- egg and dart: ellipses in U shells + darts, ratio 1.
+- bead and reel: ratio 1.25.
+- rope: slanted ovals clipped to the strip, ratio 0.4.
+- S-scroll chain: alternating mirrored S-scrolls, ratio 2.2.
+
+Clip the motifs to the strip so nothing enters the corner blocks. Corners are built for the
+bottom-left and mirrored into place (even-odd union). Edge lines are single grooves, as deep as
+the line is wide. V-carve everything with the 6.1 engine (or engrave the centre lines). Note the
+outside size and the repeats per side.
+
+### 6.3 Image relief (`relief.image`, Surfacing)
+Params: image; x, y; origin bottom-left|centre; width 150 (height follows the picture); depth 6;
+res 0.2; invert; denoise 60, tone 50, detail 25, relief 50, tool smooth 60 (0 = off); gamma 1;
+terraces 0; pass roughing|finishing; finishing bit tool|ball|flat|vbit (tool = the step tool's
+type) + V angle; finishing bit Ø (for a roughing step's smoothing) 3.175; fStep 10 %, raster
+x|y|xy, feeds 2000/500; rStep 40 %, rDown 1.5, rAllow 0.4, feeds 1500/400. Use one step to rough
+and one to finish, each with its own tool.
+
+Picture → heightmap (1 = stock top, 0 = deepest), detail radii tuned at 600 px (scale = max(w,h)/600):
+1. Invert if asked.
+2. Denoise: bilateral filter, σs = 1 + 2s, σr = 0.04 + 0.16s.
+3. Tone: levels clipping 0.5 % at both ends, then CLAHE (8 tiles across, clip 1.5 + 4s), blended
+   by 0.3 + 0.7s.
+4. Detail: unsharp mask, v + 3s(v − gauss(max(1.5, 2·scale))).
+5. Relief: low = gauss(0.04·max(w,h)); v' = low·(1 − .75s) + (v − low)·(1 + 2s), normalised.
+6. Tool smooth: gauss(0.5·s·tool radius in px), normalised.
+7. Gamma, then terraces (round to n − 1 levels).
+
+Model: a grid at `res` (raised so the grid stays ≤ 2 M points, with a warning), bilinear from the
+picture (row 0 = top), z = (v − 1)·depth.
+
+**Drop-cutter tip surface**: for each grid point, the lowest tip Z that keeps the whole cutter
+above the model. Flat: the max over a disc of radius R + res/2, done as row-wise sliding maxima.
+Ball/V: footprint offsets sorted by lift, with early exit. Points beyond the edge repeat the edge.
+- **Finishing**: one continuous zig-zag over the tip surface along X and/or Y, line step =
+  round(stepover/res) cells, with the link moves along the edge. Simplify each run without ever
+  going below a skipped point (keep within +0.01).
+- **Roughing** (flat bit): tip surface + allowance. Layers every rDown down to its minimum, X
+  rows. On each layer cut only where the layer above couldn't reach. Link rows through cleared
+  cells, otherwise start a new pass and rapid down to the previous layer + 1 mm.
+
+Warn if the V cone is shallower than the depth, or the rough stepover is > 60 %. Note the carving
+size, the depth, where X0Y0 is, and the layers or stepover.
+
+### 6.4 Box panels (`box.panels`, Projects; THICKNESS stockT)
+The six panels of a box from its **outside** size, nested on a sheet, with rabbet or butt joints and
+holding tabs, profiles cut to the exact finished size. Params: sheet corner x, y; "This step cuts"
+everything | rabbets (bit 1) | profiles (bit 2); sheet 700 × 600 × 12; box L 300, W 200, H 150; cut
+top/bottom/front/back/left/right (bools); margin 5; gap 6; allow rotation; rabbet joints on;
+rabbet width 12; rabbet stepover 55 %; shoulder finish pass on, allowance 0.3, depth per pass
+3; tabs on, length 6, height 1.5; profile bit Ø 3.175 (planned for by a rabbets step); rabbet bit Ø
+6.35 (planned for by a profiles step); profile depth per pass 1; rabbet depth per pass 1;
+cut-through 0.2; direction; feeds (profile 600/200, rabbet 800/200).
+- Inset k = T/2 with rabbets, T for butt joints. Sizes: top/bottom (L−2k)×(W−2k); front/back
+  L×H with rabbets on all 4 edges; left/right (W−2k)×H with rabbets on top and bottom. Rabbets
+  are T/2 deep and `rabbet width` wide.
+- Footprint = panel + one profile-bit Ø on every side. Nest by first-fit-decreasing shelf
+  packing, trying rows and columns × landscape/portrait/as-is orientation × sort by
+  height/area/width, and keep the first layout that places everything (rotating a panel moves its
+  rabbet edges).
+- Rabbets: centre-out rectangular spirals (rings joined by a slanted fourth side). A panel with
+  4 rabbets is cleared as one band round the raised centre. Clear from the outer edge of the
+  profile slot in to the shoulder, minus the finish allowance. Then the profile bit finishes the
+  shoulder walls as climb passes and cleans the corner stubs a big rabbet bit leaves. The rabbet
+  bit's radius may be at most (2 + √2) × the profile Ø.
+- Profiles: a CW (climb) loop per panel. Tabs per edge = min(floor(len/(3·zone)), max(1,
+  round(len/150))) with zone = tab length + Ø; tab tops at T − tab height. On rabbeted edges the
+  profile skips down to the rabbet floor. Depth T + cut-through.
+- Two-bit jobs: two steps with different tools; the "rabbets" step plans for the profile bit Ø
+  and vice versa. Conventional reverses each lap.
+
+### 6.5 V-bit mitre box (`box.vmitre`, Projects; THICKNESS stockT)
+Every panel is its face's full outside size, with a 45° mitre on all four edges, grooved round
+each panel with a **90° V-bit** from the sheet top (the box's inside face). Params: sheet 600 × 400
+× 6; cube (W, H follow L); box 120³; the six panels; margin 5, gap 4, rotation; hold skin|tabs|none;
+skin 0.3; tab length 5, height 1; cut-through 0.2 (tabs/none); bit tip flat 0; step-down 1;
+spring pass on; feeds 800/200.
+- Tip depth D = T + cut-through (or T − skin). Groove centreline offset outward off = D − T +
+  flat/2, so the part-side 45° flank passes exactly through the outside edge at the sheet bottom.
+- A bit smaller than the groove steps the waste out in loops at each depth (step-down capped at
+  the cone height), finishing on the mitre line.
+- Over a tab, the bit rises by `lift` **and** moves inward by the same amount (sliding along its
+  part-side flank), so the mitre face stays exact.
+- Nest as plain rectangles. Rapid to 1 mm above the sheet before each first plunge. Warn if the
+  tool's V angle isn't 90°.
+
+### 6.6 Phone stand (`stand.phone`, Projects; THICKNESS tTop)
+A base with a slot that holds the phone's bottom end, an optional speaker horn and an optional
+USB-C cable channel, portrait or landscape. A horn or a portrait cable makes it two pieces, cut
+side by side from one board and glued.
+- Params: x, y; style speaker horn|no horn; orientation portrait|landscape; phone (the list in
+  §7.1 + "Custom size" with H 147.6 × W 71.6 × T 7.8); landscape horn: chamber end right|left,
+  chamber length 12; case adds 2; slot auto on (lean 18°, screen hidden 3, fit 2) or manual
+  (clearance 2, slot depth 8, front step 0); end clearance 4; speaker side auto|right|left|front;
+  cable none|straight|90° (+ plug length 0 = typical); base W 0 (fit), base D 100, corner R 8;
+  tTop 19, tBot 12, part gap 15; slot from front 25; port width 6, horn mouth 0 (as wide as fits),
+  horn depth 8; dowels on (6.35, inset 12, depth 8); tabs on (6 × 2); depth per pass 1; stepover
+  40 %; cut-through 0.3; direction; feeds 800/250.
+- Phone with case: t, w, h = phone + caseAdd. The **lean** θ of a phone in a vertical-walled
+  slot of width w and back-wall height s: solve w·cosθ − s·sinθ + t·sin²θ = t by bisection.
+  Auto sizing: hf = t·sinθ + hide·cosθ (lip height), slot width for a depth d = (t·cos²θ +
+  d·sinθ)/cosθ, d = (w·cosθ − t·cos²θ)/sinθ. Start at w = t + fit; if d < hf, deepen to hf
+  (widening). A landscape horn needs d ≥ 12. Keep d ≤ tTop − 2 (then snug, min fit 0.6). Front
+  step = d − hf.
+- Slot length = (portrait: w, landscape: h) + end clearance, centred, at "slot from front". The
+  base width auto = slot (+ chamber) + 20. Checks: walls ≥ 3 mm, lean 6–30° (warn), lip grips ≥
+  1 mm, the base reaches ≥ 15 mm behind the centre of mass.
+- Horn: a port (stadium) under the speaker side of the phone's bottom edge, from 7 mm beside the
+  middle to 6 mm short of the side, through the top piece. In the bottom piece (faced down to tBot),
+  a straight flare from a throat (port length + 2) to the mouth at the front edge, run R + 1 past
+  it, cleared with zig-zag rows + a climb lap. Landscape: the slot runs on into a narrower
+  speaker chamber at one end, and the port is its floor.
+- Cable (portrait): a pocket for the leaning plug through the top piece, and a well + channel out
+  the back in the bottom piece, deep enough for the plug body (straight 12.5 × 7 × 16, cable Ø 4;
+  90°: 11 long).
+- Pockets: centre-out rectangular spirals. Outlines: rounded rects with tabs every ~100 mm. All
+  inside features first, outlines last. Notes: lean, slot size, lip, step, piece positions,
+  and the glue-up order.
+
+### 6.7 Landscape speaker stand (`stand.landscape`, Projects; THICKNESS t)
+A small block of **two glued layers** standing upright at the phone's speaker end. It holds the
+phone in landscape with the volume buttons on top, its lower long edge on the table (so no button
+is pressed), hides at most 3 mm of the screen, and carries the bottom speaker's sound through a
+horn to the front. **Be honest in the notes: a phone speaker can't make deep bass; the horn lifts
+the upper bass (300–800 Hz).** Two steps: "cut + rough" with a flat end mill (≤ 3.2 mm, so it can
+cut the port), then "horn finish" with a ball nose.
+
+- Params: x, y; pass; phone (§7.1) + custom H/W/T; volume buttons auto|left|right (auto: left
+  for iPhone and OnePlus); speaker side auto|right|left; case on, adds 2; socket clearance 0.4;
+  clearance at top 1.5; lean 15 (5–30); grip 12 (4–15); screen cover 2.5 (0.5–3); t 19 (both
+  layers); block size auto (best bass for the wood)|smallest|custom (+ depth 80, height 95);
+  horn route auto|direct|rise|dive|fold|zig; profile exponential|bass chamber|conical; throat 24
+  mm² (8–80); aspect 1.2 (width/depth); mouth roll-over 4; corner R 4; tabs 4 (6 × 2); depth per
+  pass 2; stepover 40 %; cut-through 0.3; direction; feeds 1200/300; horn res 0.2; rough
+  stepover 40 %, stepdown 2, allowance 0.3; finish stepover 10 %, raster x|y|xy; board 400 × 140,
+  margin 10, gap 10.
+- Constants: walls 3 (outside), 1.5 (between horn runs), 6 (top), 6 (back), 4 (front), floor 4;
+  port 3.2 wide; collector half-width 2.6; grille from 7 mm beside the middle to 6 mm short of the
+  side; horn runs 3 mm past the front face; wall growth ≤ 0.6 mm/mm; mouths tried 8, 16, 30 ×
+  throat; auto sizes step 15 mm (4 depths × 3 heights).
+- Geometry in the block face (y back from the front, z up from the table). The phone frame leans
+  θ back. The socket is the shape of the phone's end (thickness ± clearance, width + end
+  clearance), `grip` deep and open to the table. In front of it, the face is stepped down so the
+  wall over the screen stands `cover`. A port through the socket floor runs under the grille.
+- The horn is a **D-section channel** (half an ellipse: half-width a in the face, depth d ≤ t − 3)
+  carved into the horn layer's face and closed by the grip layer's flat back. It runs from a
+  collector groove under the port to a mouth on the front face, along a filleted route: direct,
+  rise/dive (a level run up/down), fold (3 or 5 stacked level runs), or zig (1–3 up-and-down runs).
+  The area follows the profile (exponential S0·(Sm/S0)^t; conical; bass chamber = a neck, a 5×S0
+  chamber, then a flare), limited by the room to the faces and the other runs, and smoothed. The
+  mouth rolls out over a quarter circle of radius `lip`.
+- **Sound model** (estimate ±3 dB): a chain of lossy duct transfer matrices (Webster horn with
+  viscous/thermal wall losses: α = √(ωη/2ρ)·(1 + (γ−1)/√Pr)/(r_h·c)), ended by the radiation
+  impedance of a baffled piston of the mouth's area (J1 and Struve H1 by power series). Source: a
+  micro speaker (Sd 1 cm², Mms 0.07 g, f0 850 Hz, Q 1.3) behind its grille (open area = length × 1
+  mm × 0.45, 1 mm thick). Gain = mouth sound power / bare-grille sound power, from 200 Hz to 8 kHz
+  in 1/6 octaves. Score = ½·mean(300–800) + ½·mean(800–6000) − 0.3·σ. Search routes × mouths
+  coarsely per block size, then refine the best. Auto size keeps the **smallest block within 1 dB
+  of the best upper bass**.
+- Machining: the grip layer (step pocket, then the socket as scan lines started outside the block,
+  then the port, cut through) and the horn layer (the horn roughed with the layered raster of 6.3
+  on a model of the D-channel; finished with a ball-nose zig-zag only where the cutter goes below
+  the face). Both outlines get tabs. The two layers are nested on the board, and mirrored when
+  the phone's end is on the right.
+- Notes: block size and wood used; the predicted gain at 250/500/1k/2k/4k Hz and the upper-bass
+  band; the sizes tried; the layout; glue-up (edges flush, keep glue out of the horn, felt round
+  the port, soft woods need sharp bits).
+
+### 6.8 Speaker enclosure (`box.speaker`, Projects; THICKNESS t)
+Designs a sealed or ported box for a driver, then cuts all its panels from a sheet.
+- Drivers (shape, cutout, frame, screw circle or oval inset, screws, Sd cm², displacement L,
+  mounting depth mm):
+  - 2" round: 46, 56, 52, 4, 13, .02, 30
+  - 3" round: 72, 85, 78, 4, 28, .05, 40
+  - 3" square frame: 72, 80, 96, 4, 28, .05, 40
+  - 4": 93, 108, 100, 4, 50, .10, 50
+  - 5.25": 118, 140, 128, 4, 88, .2, 60
+  - 6.5": 144, 168, 156, 4, 132, .4, 70
+  - 8": 183, 210, 195, 8, 220, .8, 90
+  - 10": 232, 262, 246, 8, 330, 1.4, 120
+  - 12": 282, 312, 296, 8, 480, 2.2, 135
+  - 15": 352, 390, 370, 8, 855, 3.5, 165
+  - 18": 425, 465, 445, 8, 1210, 5, 190
+  - ovals: 4x6 (96×142, 104×154, inset 6, 4, 70, .15, 50), 5x7 (112×163, 128×182, 7, 4, 100, .25,
+    60), 6x8 (125×178, 150×200, 8, 4, 125, .35, 65), 6x9 (146×222, 160×235, 7, 4, 165, .5, 80),
+    4x10 (95×232, 105×255, 6, 4, 110, .3, 55).
+- Typical Thiele-Small values (fs Hz, Qts, Vas L, Xmax mm):
+  - full-range: 2" 150/.8/.3/1.5; 3" 110/.7/1/2; 4" 90/.55/3/2.5; 5.25" 70/.45/8/3; 6.5" 60/.45/18/3.5;
+    8" 50/.4/40/4; 4x6 90/.7/3/2.5; 5x7 75/.6/6/3; 6x8 70/.6/9/3.5; 6x9 60/.55/22/4.5; 4x10 80/.6/6/3.
+  - woofer: 4" 70/.4/4/3; 5.25" 55/.38/12/4; 6.5" 45/.38/25/5; 8" 38/.35/50/6; 10" 30/.35/90/7;
+    12" 28/.35/140/8; 15" 25/.35/250/8; 6x9 45/.45/30/5.
+  - subwoofer: 8" 35/.45/20/10; 10" 28/.45/40/12; 12" 25/.45/60/13; 15" 22/.45/110/14;
+    18" 20/.4/200/15.
+  - or "my driver" (fs, Qts, Vas, Xmax, Sd, mounting depth).
+- Box auto: ported if Qts < 0.45. **Sealed**: Vb = Vas/((Qtc/Qts)² − 1), Qtc 0.707 by default (if
+  Qtc ≤ 1.05·Qts warn and use 1.2·Qts), fc = fs·Qtc/Qts, f3 = fc·√(a + √(a²+1)) with a =
+  1/(2Qtc²) − 1. **Ported** (warn if Qts > 0.55): Vb = 15·Qts^2.87·Vas, Fb = 0.42·fs·Qts^−0.9,
+  f3 = 0.26·Qts^−1.4·fs. Round tube: the smallest standard tube (38, 51, 64, 76, 102, 127, 152
+  mm) that keeps port air below 17 m/s at Xmax (v = Sd·Xmax·ω/(n·area)). Length (cm) =
+  23562.5·D²·n/(Fb²·Vb) − 0.732·D. Slot port: area from the same speed limit, length (cm) =
+  30000·Sp/(Fb²·Vb) − 0.826·√Sp, formed by a shelf panel along the bottom of the front. Warn on
+  ports < 10 mm long.
+- Stuffing none|light|full acts as a bigger box (sealed +10 %/+20 %; ported lining only, +5 %).
+  Gross volume = net/(1+k) + driver + port tube (+ wall) + bracing.
+- Inside proportions (depth : width : height) golden 0.62:1:1.62 | 1:1.26:1.59 | cube. Nudge to
+  the minimums (frame + 30 − 2t wide; driver + port height; magnet depth + 15; port length if
+  "deepen box", otherwise a 90° elbow note) while keeping the volume.
+- Panels (butt joints): front/back W×H overlap everything, top/bottom W×depth span the width,
+  sides depth×h fit between, + a slot shelf. Cut: all six | front + back | top, bottom, sides |
+  front only. MaxRects nesting (§3) with spacing, then per panel in travel order:
+  - driver cutout (circle/oval/square, with holding tabs in big cutouts) + optional flush-mount
+    rebate (ring pocket) + screw pilots (mark 1 mm | drill | none);
+  - ports and terminal cup Ø 60 on the back;
+  - the outline last, on tabs, climb.
+- Notes: box type, volume, tuning, f3, port size and air speed, outside/inside size, magnet
+  clearance, panel list.
+
+---
+
+## 7. Data
+
+### 7.1 Phones (bare phone H × W × T mm; speaker right of the USB-C port unless "F" = front-firing)
+Apple: iPhone 17 Pro Max 163.4×78.0×8.75, 17 Pro 150.0×71.9×8.75, Air 156.2×74.7×5.64, 17
+149.6×71.5×7.95, 16 Pro Max 163.0×77.6×8.25, 16 Pro 149.6×71.5×8.25, 16 Plus 160.9×77.8×7.8, 16
+147.6×71.6×7.8, 16e 146.7×71.5×7.8, 15 Pro Max 159.9×76.7×8.25, 15 Pro 146.6×70.6×8.25, 15 Plus
+160.9×77.8×7.8, 15 147.6×71.6×7.8.
+Samsung S: S25 Ultra 162.8×77.6×8.2, S25+ 158.4×75.8×7.3, S25 146.9×70.5×7.2, S24 Ultra
+162.3×79.0×8.6, S24+ 158.5×75.9×7.7, S24 147.0×70.6×7.6.
+Samsung A: A56 5G 162.2×77.5×7.4, A36 5G 162.9×78.2×7.4, A26 5G 164.0×77.5×7.7, A17 164.4×77.9×7.5,
+A07 167.4×77.4×7.6, A55 161.1×77.4×8.2, A35 161.7×78.0×8.2, A25 5G 161.0×76.5×8.3, A16 5G and A16
+164.4×77.9×7.9, A15 5G and A15 160.1×76.8×8.4, A06 167.3×77.3×8.0, A54 5G 158.2×76.7×8.2, A34 5G
+161.3×78.1×8.2, A24 162.1×77.6×8.3, A14 5G and A14 167.7×78.0×9.1, A05s 168.0×77.8×8.8, A05
+168.8×78.2×8.8.
+Google: Pixel 10 Pro XL 162.8×76.6×8.5, 10 Pro and 10 152.8×72.0×8.6, 9 Pro XL 162.8×76.6×8.5, 9
+Pro and 9 152.8×72.0×8.5, 9a 154.7×73.3×8.9, 8 Pro 162.6×76.5×8.8, 8 150.5×70.8×8.9, 8a
+152.1×72.7×8.9, 7 Pro 162.9×76.6×8.9, 7 155.6×73.2×8.7, 7a 152.0×72.9×9.0, 6 Pro 163.9×75.9×8.9, 6
+158.6×74.8×8.9, 6a 152.2×71.8×8.9, 3 XL 158.0×76.7×7.9 F, 3 145.6×68.2×7.9 F.
+OnePlus: 13 162.9×76.5×8.9, 12 164.3×75.8×9.15.
+Show these as a drop-down grouped by maker, with "Custom size" first. Help text: "spec-sheet sizes;
+check against your phone".
+
+### 7.2 Op icons (24×24, stroke)
+Give every op its own small pictogram (stacked lines for facing, a nested rect for pocket, a
+dashed rect for profile, three dots for drill holes, a dotted circle for bolt circle, a dome
+curve, a ruler, a tick dial, a V for V-carve, a framed rect for scroll frame, a box for box panels,
+a phone on a base, a speaker cabinet, …).
+
+---
+
+## 8. Self-test (built into the page)
+
+Add a **Self-test** button in the Machine (gear) section. It runs every op with its defaults (and
+a demo picture / built-in ornament where an op needs one) on a scratch job, using a suitable tool
+(V-bit 60° for V ops and 90° for the mitre box, ball for finishing, 3.175 flat for the stands),
+and reports pass/fail per op:
+1. `ok` and non-empty G-code, no `NaN`/`Infinity`/`-0`.
+2. The G-code parses back into moves. Every G1/G2/G3 has an F in effect. No G0 below
+   top + clearance except onto a cleared spot (track the deepest Z cut at each 1 mm cell and
+   allow it there), and no arc over 180°.
+3. Starts and ends at safe Z. For ops with a plain `depth` field, the deepest feed is within
+   0.01 mm of top − depth (through-stock: stock + breakthrough).
+4. A step deleted with ✕ is gone with no dialog. New job → the Stock tab is active.
+
+Also check by hand: the Sim view shows no red gouges for any op's defaults.
+
+---
+
+## 9. Build order and acceptance checklist
+
+1. Core: IR, schema, registry, job builder, posts, analysis, api. Test with a pure-Python harness
+   (a job JSON in, G-code out).
+2. The page shell, the worker + fallback, the status, and the three-step Job pane with
+   schema-driven forms, autosave, import/export, op memory.
+3. Preview (Top/Side, stock drawing, bands), G-code pane, Sim.
+4. The standard library (§5), then the self-test.
+5. The generators (§6) in this order: speaker enclosure, V-carve (+ SVG/DXF), scroll frame, image
+   relief, box panels, V-bit mitre box, phone stand, landscape stand.
+6. A final pass: every op runs with its defaults, the self-test is all green, the layout works
+   at 360 px wide, there are no console errors, and the file opens from file:// with the network
+   on (Pyodide) and then offline after the first load.
+
+Done means: the user opens `cheeseshop.html`, sets the stock, adds tools, adds operations, sees
+the toolpaths in Top/Side/Sim, reads any warnings, and downloads G-code that their machine can
+run safely.
