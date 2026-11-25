@@ -348,7 +348,9 @@ segment points as **Float32Array**s, transferred rather than copied.
 - Messages under the preview: notes (muted), warnings (gold), error (red, and the canvas is
   dimmed). Stats: Lines, Cycle time (~3m 20s), X / Y / Z cut ranges.
 - G-code pane: copy (clipboard, or select the text as a fallback) and a gold **.nc** download
-  named from the job. It shows the first 6000 lines ("(… N more lines in the download)").
+  named from the job. Downloads (the .nc and job export) save into one folder the user picks on the
+  first save, remembered in IndexedDB (File System Access `showDirectoryPicker`, re-asking permission
+  once a session if needed); browsers without it fall back to a normal download. It shows the first 6000 lines ("(… N more lines in the download)").
   Comments are greyed and `M0` lines gold.
 - Preview canvas (HiDPI). Modes **Top / Side / Sim**, zoom −, +, Fit (also on double-click), wheel
   zoom at the cursor, drag to pan, pinch zoom. Auto-fit until the user moves the view. Draw: a
