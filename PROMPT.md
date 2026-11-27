@@ -366,6 +366,66 @@ segment points as **Float32Array**s, transferred rather than copied.
   depth, in wood tones (214, 170, 106). Mark in red every rapid whose **tool-centre point**
   passes more than 0.05 mm below the surface already cut there ("N rapid gouges (red)"). Caption: "simulated cut · deepest D mm".
 
+### 4.6 G-code scanner (JavaScript, `GScan.scan(text, opts)`)
+A **Scan** button in the header swaps the Job pane for a scanner of G-code from any CAM; Preview
+and G-code show the corrected file. It is plain JavaScript loaded into the same worker as the
+engines (it works before Pyodide loads), and the same page built with `SCAN_ONLY = true` (no
+Python, no other engines, Example loaded at start) is a standalone "G-code Scanner".
+- **Read**: a modal interpreter in mm with Z from the stock top (a "Z0 on spoilboard" file is
+  shifted by the stock thickness): comments `( )` / `;` (nested, unclosed and stray parentheses
+  flagged), words, G20/21, G90/91, G90.1/91.1, G17/18/19 arcs (IJK or R, helical, P turns),
+  G93/94, F, S, T, M3/4/5, M6, G4, G92/G92.1, G10 L20, G28/G30, G53, G54-59, probes, and the
+  drilling cycles G73/81/82/83/85/89 with G98/G99 (G91 forms too). Unknown positions stay unknown
+  (start, after G28/G53, after a tool change, which may re-zero Z).
+- **Cut maps** in 1 mm cells: the deepest Z of the bit centre (for depth per pass) and of the whole
+  bit, stamped with its shape at 0.9 R (for "is this rapid in air"). A rapid below Z0 is an error
+  only where the bit-footprint map hasn't been cut below it.
+- **Checks** (id, severity, fix, fix on by default): rapids through the stock (error; lift to safe
+  Z, move, rapid to clearance, plunge at the plunge feed), rapid plunges (error; rapid to clearance
+  then feed), XY moves with Z unknown (warn; lift first), rapids < 0.5 mm over uncut stock (warn;
+  lift to clearance), travel below safe Z (note; off), cutting with the spindle off / S0 (error;
+  M3 S + G4), no spin-up pause after M3 (warn; G4 P), M4 (warn; M3), rpm out of range (warn; off),
+  feed moves before any F (error; add one), plunging > 1.25 × the plunge advice (warn; slower F),
+  feeds over the top feed (note; off), G1 in the air and straight G1 retracts (notes; rapid, off),
+  arcs whose end radius differs (GRBL's rule: > 0.005 mm and > 0.5 mm or 0.1 %; error; move the
+  centre to the nearest point on the bisector), R arcs too short for their chord (error; R = half
+  chord), full circles with R (error), drilling cycles on GRBL/FluidNC (error; written out as moves,
+  pecks from the R plane), M6 on GRBL (error) or FluidNC without M6 (warn) → M5, lift, comment,
+  M0, tool change / pause / program end with the bit low (warn; lift), no M2/M30 (note; M5, lift,
+  M30), unknown G/M codes (error; remove the harmless ones: G64, G61.1, G15, G97, G98/99, G43 + H,
+  M7, M48-53), G41/42 (error, no fix), letters O/H/D/Q/E… (error; remove), A/B/C (warn), malformed
+  lines (error), broken comments (error; repair), non-ASCII (error on GRBL/FluidNC, naming the
+  real-time command each UTF-8 byte would trigger: 0x84 safety door, 0x85 jog cancel, 0x90-0x9D
+  overrides, 0x9E spindle stop, 0xA0/A1 coolant; replace with ASCII), no G20/21 (warn; G21 unless
+  the sizes look like inches), no G90 (warn), wrong-looking units, cuts into the spoilboard, nothing
+  below Z0, G92 (warn; G92.1 at the end, off), G28 with positions, G53, work offsets, G4 P > 60.
+- **Writing the copy**: edits are queued per line (insert before/after, replace, change words, new
+  feed) and the writer keeps the original's modal state around them: it tracks the motion mode,
+  G90/91 and F of what it has written and puts back G1/G2/G91/F on the next original line that
+  relied on them. Inserted lines use the file's units, offsets and distance mode. The copy is read
+  again: the counts left after the fixes, and the preview, come from it.
+- **Feeds and speeds** per tool (diameter, flutes, type, angle from your settings, then the file's
+  comments: Fusion `D=6.35 … TAPER=45deg`, `Ø`, `D6.35`, `1/4"`, `6 mm`; then the job's tools,
+  then 6.35 flat 2-flute). Chip-load ranges in inch/tooth at 1/8, 1/4, 3/8, 1/2": softwood .003-.005,
+  .009-.011, .015-.018, .019-.021; hardwood .002-.004, .008-.010, .013-.015, .016-.018; plywood
+  .003-.006, .010-.012, .015-.017, .019-.021; MDF .004-.007, .013-.016, .020-.023, .024-.027;
+  acrylic .002-.004, .006-.008, .008-.010, .010-.012; HDPE .003-.006, .007-.010, .010-.012,
+  .012-.016; aluminium .0005-.001, .001-.002, .002-.003, .003-.004 (smaller bits scale linearly).
+  V-bits and balls use the diameter they cut with at their depth. Advice: feed = rpm × flutes ×
+  low end; over the top feed → lower rpm (within the spindle range); plunge = feed × .33 (hardwood,
+  acrylic .25, aluminium .2), at most top feed / 3; depth per pass for flat bits 1.0/0.5/0.75/1.0/
+  0.5/0.75/0.2 × D (halved under 3 mm). The file's time-weighted median cutting feed and most-used
+  rpm give its chip load: < half the low end "rubbing", < low "light", ≤ 1.15 × high "good", else
+  "heavy". **Apply** rewrites S and scales every cutting feed of that tool by one factor (so slower
+  finishing passes stay slower), capped by the top feed.
+- **UI**: Load G-code (or drop a file), Example; a summary (errors · warnings, what is left after
+  the fixes, Save the fixed file `name-fixed.nc`, Copy); the problems with their line numbers (click:
+  the G-code pane jumps to that line of the copy and flashes it), each with a Fix/Fixed toggle; the
+  tool cards (editable size, flutes, type; file vs suggested rpm, feed, plunge, chip load; Apply);
+  "Machine and stock": controller, Z0 on stock top / spoilboard, spindle by G-code / by hand, stock
+  thickness, safe Z, clearance, top feed, spindle min/max, spin-up. Settings are kept in
+  localStorage (`cheeseshop.scan.v1`). Changed lines are highlighted in the G-code pane.
+
 ---
 
 ## 5. Operations: the standard library
@@ -857,7 +917,9 @@ Also check by hand: the Sim view shows no red gouges for any op's defaults.
 4. The standard library (§5), then the self-test.
 5. The generators (§6) in this order: speaker enclosure, V-carve (+ SVG/DXF), scroll frame, image
    relief, box panels, V-bit mitre box, phone stand, landscape stand.
-6. A final pass: every op runs with its defaults, the self-test is all green, the layout works
+6. The G-code scanner (§4.6): its checks on small files with one mistake each, then every op's own
+   G-code must scan without errors or warnings.
+7. A final pass: every op runs with its defaults, the self-test is all green, the layout works
    at 360 px wide, there are no console errors, and the file opens from file:// with the network
    on (Pyodide) and then offline after the first load.
 
