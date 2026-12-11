@@ -854,6 +854,51 @@ Designs a sealed or ported box for a driver, then cuts all its panels from a she
 - Notes: box type, volume, tuning, f3, port size and air speed, outside/inside size, magnet
   clearance, panel list.
 
+### 6.9 Rudder angle sensor (`marine.rudder_sensor`, Projects; THICKNESS stockT)
+A housing for an AS5600 magnetic angle module, cut from the **top** of one sheet of HDPE
+(StarBoard) or acetal: a base, a bearing cap, an input arm and a magnet jig. The shaft is a 316
+stainless hex bolt with a diametric magnet glued to its head; the arm turns the bolt, the chip
+reads the magnet.
+- Fields (defaults, mm): sheet corner x/y 0; sheet thickness stockT 12.7 (min 8); board W × L
+  23 × 23 and fit 0.15 a side; chip offset dX/dY 0 (chip centre from board centre); board
+  thickness 1.6; chip height 1.5 (SOIC-8 ≤ 1.75); epoxy over chip 0.6; magnet-to-chip gap 1.5
+  (0.5–3); bolt Ø 6, head height 4, head across corners 11.05; magnet Ø 6 × 2.5; cable Ø 4.5;
+  cap size 44; flange 14 (base beyond the cap each side); mounting hole Ø 5.5 (#10/M5); cap
+  screw hole Ø 4.5 (#8); arm length 50 (shaft to outer link hole), arm width 18; link hole Ø 5.2
+  (M5 ball-joint stud), link holes 3 at pitch 10 (outer one at arm length, then inward); magnet
+  jig on; gap between parts 12; tabs on (W 5, H 1.5, shown only when tabs are on); cut-through
+  0.3; depth per pass 1.5; stepover; direction; feed 1000; plunge 300.
+- Sizes: pocket = board + 2·fit, depth = board + chip + epoxy cover. Cap Sc = cap size, base Sb =
+  Sc + 2·flange. Cap screws sit on the diagonals at s = max(pocket W, L)/2 + max chip offset +
+  screw Ø/2 + 2; error "cap is too small for the board: make it at least N" if s + screw Ø/2 + 2 >
+  Sc/2. Mounting holes at Sb/2 − max(mount Ø/2 + 3, flange/2). Magnet chamber Ø = max(head AC,
+  magnet Ø) + 2, depth from the cap's mating face = gap − cover + head height + magnet thickness,
+  so the gap doesn't depend on the sheet; error if that leaves under 3 mm of cap. Shaft bore =
+  bolt + 0.2. Cable channel width = max(cable + 0.5, bit), depth min(T − 2, cable + cover).
+- Errors: any hole (bore, link, magnet, cap screw, mounting) smaller than bit + 0.05 → "use a
+  smaller bit"; bit radius < 0.3. Warn when the bit is over 3.6: the cap screw pilots are
+  bit-sized, so drill 3.2 by hand.
+- Layout left to right: base | cap | arm, the jig above the cap, parts `gap + bit` apart.
+- Cut order, everything from the top, outlines last:
+  - **base**: the board pocket (offset pattern), placed so the **chip** sits on the base centre
+    (shift by −chip offset); bit-radius peck holes in its four corners so a square-cornered board
+    drops in; the cable channel from the pocket out past the front edge (zigzag); four cap screw
+    pilots pecked through at bit size; four mounting holes through;
+  - **cap** (its machined face is the mating face; fit it upside down): magnet chamber pocket,
+    shaft bore through, four screw clearance holes through;
+  - **arm**: hub bore (bore + 0.1) and the link holes through; a link hole that would run into the
+    hub is left out with a warning;
+  - **jig** (if on): head socket Ø head AC + 0.15, depth min(3, T − 3), and a magnet hole Ø
+    magnet + 0.1 through;
+  - outlines through on tabs: base (rounded rect, corner 6, 4 tabs), cap (corner 5, 3 tabs), arm
+    (slot shape, round ends, 2 tabs), jig (circle Ø chamber + 9, 2 tabs).
+- Notes: sheet used (W × H); board pocket depth; magnet chamber depth and Ø; "magnet to chip N mm
+  with the bolt head drawn up to the chamber roof"; hardware: M6 316 hex bolt ~T + 25 long, 2 nuts
+  + nylon washer, 4 #8 316 pan-head self-tappers whose length is the first of 3/4", 1", 1-1/4",
+  1-1/2", 1-3/4", 2" that is at least 1.5·T (through the cap and half a sheet of base), 4 #10
+  mounting screws, M5 rod with 2 ball joints.
+- Self-test and samples run it with a 3.175 flat (its M6 bore needs a bit under 6.2).
+
 ---
 
 ## 7. Data
@@ -882,7 +927,7 @@ check against your phone".
 Give every op its own small pictogram (stacked lines for facing, a nested rect for pocket, a
 dashed rect for profile, three dots for drill holes, a dotted circle for bolt circle, a dome
 curve, a ruler, a tick dial, a V for V-carve, a framed rect for scroll frame, a box for box panels,
-a phone on a base, a speaker cabinet, …).
+a phone on a base, a speaker cabinet, a sensor box with an arm for the rudder sensor, …).
 
 ---
 
@@ -892,7 +937,7 @@ Add a **Self-test** button in the Machine (gear) section. The checker lives in `
 called through `api.selftest_op_json(op_id)`. It runs every op with its defaults (and a demo
 picture / built-in ornament where an op needs one) on a scratch job, using a suitable tool (V-bit
 60° for V ops and 90° for the mitre box, ball for relief finishing, 3.175 flat for the stands, a
-6.35 flat for everything else including the dome), and reports pass/fail per op:
+3.175 flat for the rudder sensor, a 6.35 flat for everything else including the dome), and reports pass/fail per op:
 1. `ok` and non-empty G-code, no `NaN`/`Infinity`/`-0`.
 2. The G-code parses back into moves. Every G1/G2/G3 has an F in effect, and no arc is over
    180°. No G0 goes into material: keep a 0.5 mm grid of the deepest Z cut so far, stamping each
@@ -916,7 +961,7 @@ Also check by hand: the Sim view shows no red gouges for any op's defaults.
 3. Preview (Top/Side, stock drawing, bands), G-code pane, Sim.
 4. The standard library (§5), then the self-test.
 5. The generators (§6) in this order: speaker enclosure, V-carve (+ SVG/DXF), scroll frame, image
-   relief, box panels, V-bit mitre box, phone stand, landscape stand.
+   relief, box panels, V-bit mitre box, phone stand, landscape stand, rudder angle sensor.
 6. The G-code scanner (§4.6): its checks on small files with one mistake each, then every op's own
    G-code must scan without errors or warnings.
 7. A final pass: every op runs with its defaults, the self-test is all green, the layout works
