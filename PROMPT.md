@@ -370,7 +370,8 @@ segment points as **Float32Array**s, transferred rather than copied.
 A **Scan** button in the header swaps the Job pane for a scanner of G-code from any CAM; Preview
 and G-code show the corrected file. It is plain JavaScript loaded into the same worker as the
 engines (it works before Pyodide loads), and the same page built with `SCAN_ONLY = true` (no
-Python, no other engines, Example loaded at start) is a standalone "G-code Scanner".
+Python, no other engines) is a standalone "G-code Scanner". Both open with **no file loaded**;
+the example file is loaded only when the person asks for it.
 - **Read**: a modal interpreter in mm with Z from the stock top (a "Z0 on spoilboard" file is
   shifted by the stock thickness): comments `( )` / `;` (nested, unclosed and stray parentheses
   flagged), words, G20/21, G90/91, G90.1/91.1, G17/18/19 arcs (IJK or R, helical, P turns),
@@ -403,7 +404,10 @@ Python, no other engines, Example loaded at start) is a standalone "G-code Scann
   feed) and the writer keeps the original's modal state around them: it tracks the motion mode,
   G90/91 and F of what it has written and puts back G1/G2/G91/F on the next original line that
   relied on them. Inserted lines use the file's units, offsets and distance mode. The copy is read
-  again: the counts left after the fixes, and the preview, come from it.
+  again: the counts left after the fixes, and the preview, come from it. A warning or error that
+  appears only in the copy (made by a fix; there should be none) is listed too, marked "after the
+  fixes" with no Fix toggle; notes that appear only in the copy (about the fixes' own moves) are
+  not listed.
 - **Feeds and speeds** per tool (diameter, flutes, type, angle from your settings, then the file's
   comments: Fusion `D=6.35 … TAPER=45deg`, `Ø`, `D6.35`, `1/4"`, `6 mm`; then the job's tools,
   then 6.35 flat 2-flute). Chip-load ranges in inch/tooth at 1/8, 1/4, 3/8, 1/2": softwood .003-.005,
@@ -415,10 +419,21 @@ Python, no other engines, Example loaded at start) is a standalone "G-code Scann
   low end; over the top feed → lower rpm (within the spindle range); plunge = feed × .33 (hardwood,
   acrylic .25, aluminium .2), at most top feed / 3; depth per pass for flat bits 1.0/0.5/0.75/1.0/
   0.5/0.75/0.2 × D (halved under 3 mm). The file's time-weighted median cutting feed and most-used
-  rpm give its chip load: < half the low end "rubbing", < low "light", ≤ 1.15 × high "good", else
-  "heavy". **Apply** rewrites S and scales every cutting feed of that tool by one factor (so slower
+  rpm (if the tool never cuts sideways, the last S in effect while it ran) give its chip load: < half the low end "rubbing", < low "light", ≤ 1.15 × high "good", else
+  "heavy". A bit with no sideways cutting feed, only plunges (a drill, or Cheese Shop's own drill
+  ops), is judged on its time-weighted median **plunge** feed against **half** the chip-load range
+  (drilling takes about half the side-cutting chip); its advised feed and plunge are both rpm ×
+  flutes × that halved low end, at most top feed / 3, and its card notes "This bit only plunges:
+  its chip load is worked out from the plunge feed (half the side-cutting chip suits drilling)."
+  in place of the fast-plunge note. **Apply** rewrites S and scales every cutting feed of that tool by one factor (so slower
   finishing passes stay slower), capped by the top feed.
-- **UI**: Load G-code (or drop a file), Example; a summary (errors · warnings, what is left after
+- **UI**: Load G-code (or drop a file anywhere on the page) and the file's name and line count
+  ("no file loaded" before one). With no file: an **Example** button (tooltip "Load an example
+  file with the usual mistakes, to see what the scanner does") and, where the results go, "Load a
+  G-code file, or drop one anywhere on the page. It is read in this browser and never uploaded.
+  No file at hand? **Example** loads one with the usual mistakes." Once a file is loaded, Example
+  gives way to a **clear (×)** button ("Clear: unload this file") that empties the scanner: no
+  file, the per-file tool edits forgotten, Preview and G-code blank. Then a summary (errors · warnings, what is left after
   the fixes, Save the fixed file `name-fixed.nc`, Copy); the problems with their line numbers (click:
   the G-code pane jumps to that line of the copy and flashes it), each with a Fix/Fixed toggle; the
   tool cards (editable size, flutes, type; file vs suggested rpm, feed, plunge, chip load; Apply);
