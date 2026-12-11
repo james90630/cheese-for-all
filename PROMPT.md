@@ -159,9 +159,10 @@ Job JSON:
    of [op id, params, tool fields, safe_z, clearance, direction, and `areas` only if the op has
    USES_PREV]. An edit to one step regenerates only that step.
 6. **Bit check**: warn "`label`: Tn is a V-bit; this operation expects a flat end mill" when the
-   tool type isn't allowed. Allowed types: V-carve, Scroll frame, V-bit mitre box: vbit. Image
-   relief: flat/ball/vbit. Dome, Landscape stand: flat/ball. Bezel, Ruler, Test pattern: any. Arc,
-   Slot: flat/ball/vbit. Drill ops: flat/drill. Everything else: flat.
+   tool type isn't allowed. Allowed types: V-carve, Scroll frame, V-bit mitre box: vbit. V-carve
+   inlay: vbit/flat. Image relief: flat/ball/vbit. Dome, Landscape stand, Electric guitar:
+   flat/ball. Bezel, Ruler, Test pattern: any. Arc, Slot: flat/ball/vbit. Drill ops: flat/drill.
+   Everything else: flat.
 7. **Overlap check**: rasterise each step's cutting moves (tool-centre lines below top − 0.05)
    into 2 mm cells.
    If two steps of *different* ops share > 20 cells and > 2 % of the smaller one's cells, or ≥ 3
@@ -240,7 +241,10 @@ fine), `time_s` = (3-D feed distance / F + 3-D rapid distance / rapid_rate) · 6
   offset, so it is the tool-centre path), `rrect(x0,y0,x1,y1,rc)`. `Loop(pts)` walks a closed
   polyline by arc length.
 - `cut_loop(tp, ctx, pts, depth, stepdown, feed, plunge, ramp=4°, tabs=0, tab_w, tab_h,
-  floor=0)`: cuts a closed tool-centre path from a surface already at `floor` below the top.
+  floor=0, feed_in=False)`: cuts a closed tool-centre path from a surface already at `floor` below
+  the top. It rapids to floor + clearance, then feeds to the floor; with `feed_in` (the floor was
+  cut by another step or job, which may have been skipped) it rapids only to top + clearance and
+  comes down to the floor at the plunge feed.
   Each level ramps down over the first rl = min(L/3, step/tan(ramp)) of the loop (which also
   clears the last level's wedge), then runs the rest of the lap. Tabs are spread evenly over L − rl,
   each (tab_w + tool Ø) long on the path. On levels below the tab top, feed up onto the tab, and
@@ -914,6 +918,282 @@ reads the magnet.
   mounting screws, M5 rod with 2 ball joints.
 - Self-test and samples run it with a 3.175 flat (its M6 bore needs a bit under 6.2).
 
+### 6.10 Shape cutout (`profile.shape`, Profiles)
+Cuts every closed shape of an SVG or DXF out of the sheet, on the outside, the inside or the
+line, with a ramp on every pass and holding tabs. Read the file with the §6.1 importers (an SVG
+arrives already parsed by the page as `shapes`); offsets are polygon offsets with round joins
+(shapely, or Clipper with an arc tolerance of 0.02 mm).
+- Params: file (SVG/DXF); cx, cy 100,100; fit width 0 and fit height 0 (0 = the file's size;
+  with both set, scale to fit inside both, keeping the proportions); rotate 0; mirror off; tool
+  side auto|outside|inside|on ("auto = outer outlines outside (parts), shapes inside them inside
+  (holes)"); the through-stock block (§2.4: depth 6 shown only while through is off, breakthrough
+  0.5); stepdown 1.5; feeds 1000/300; direction; ramp angle 4 (0.5–30); tabs per shape 4 (0–40,
+  0 = none); tab spacing 0 (0 = tabs per shape, otherwise one tab about every this far round each
+  outline); tab width 8; tab height 2; tabs on holes on ("off = holes are cut free (small slugs
+  can be thrown)").
+- Shapes: keep paths that are closed, have ≥ 3 points and an area over 1e-6 mm². Errors: no file
+  "load an SVG or DXF file with the shapes to cut out"; only open lines "no closed shapes in NAME:
+  it has only open lines, and a cutout needs closed outlines"; nothing usable "no usable shapes in
+  NAME". Open lines alongside closed shapes are skipped with the warning "N open line(s) in NAME
+  skipped: a cutout needs closed outlines (join the ends in your drawing program)".
+- Placement: centre the closed shapes' bounding box on the origin, scale (fit), mirror X, rotate,
+  then move to (cx, cy). Every ring is made anticlockwise.
+- Nesting depth of a shape = how many larger shapes contain its first point. With side auto an
+  odd depth is a hole (cut inside), an even one a part (cut outside); any other side applies to
+  all. Tool-centre loops: outside = offset +r (keep the loops with positive area), inside =
+  offset −r (if nothing is left, the hole is smaller than the bit: skip it and count it), on = the
+  line itself.
+- Narrow spots: for an outside cut, the wood the bit can't reach = offset(loops, −r) minus the
+  shape; for an inside cut = the shape minus offset(loops, +r). Drop hair-thin strips (shrink by
+  0.05 then grow by 0.05). A piece counts when its bounding-box diagonal is over 1.6 r or it
+  survives an inward offset of 0.35 r. Warnings (with the first one's position "near X.x Y.y"):
+  "N hole(s) smaller than the D mm tool and not cut", "N spot(s) narrower than the D mm tool
+  (slots or sharp inside corners) and left uncut". If every shape is too small: error "every
+  shape in NAME is smaller than the D mm tool". Square corners and round holes give no warning.
+- Cutting (Python): if tabs are on (tabs > 0 or spacing > 0) and tab height ≥ depth, warn "tab
+  height is not less than the depth; tabs left out". Cut the deepest-nested loops first, so a part
+  is cut free last; within one depth, take the loop with a vertex nearest the tool next, and start
+  it at that vertex. Climb (M3) runs outside and on-the-line loops clockwise and inside loops
+  anticlockwise; conventional the other way. Tabs go on outside loops, and on holes too when
+  "tabs on holes" is on: n = max(1, round(L / spacing)) with a spacing, else tabs per shape, but
+  never more than floor(0.5·L / (tab width + 2r)) (tabs take at most half the loop; note "N
+  outline(s) too short for the tabs asked for; fewer tabs there (narrower tabs fit more)"). Each
+  loop is a `cut_loop` (§3) with the ramp angle and tabs. Nothing cut: error "nothing to cut".
+- Notes: "NAME: W x H mm; N shapes cut outside, N cut inside, N cut on the line", plus the
+  through-stock note.
+- Checks (an 80 × 50 plate with a Ø16 hole at 20,25, a Ø4 hole at 60,25 and a stray line, centred
+  on 100,100, through 12 mm stock, 6.35 bit): cut bounds X 56.825…143.175, Y 71.825…128.175, Z
+  −12.5; warnings for 1 open line and 1 hole smaller than the tool; the Ø16 hole is cut before the
+  plate; no straight plunge anywhere (every pass ramps); 4 tabs on the plate + 1 on the hole on
+  the last passes; tabs 0 = none; sides outside/inside/on put the tool centre +r/−r/0 from the line;
+  climb runs the plate clockwise; a 4 mm wide slot is warned; a file of only open lines and no file
+  are refused.
+
+### 6.11 V-carve inlay (`vcarve.inlay`, Engraving)
+A matching pocket and plug from one SVG or DXF drawing, cut with the same V-bit, one step per
+part. The pocket is V-carved into the base board; the plug is the mirror image, V-carved upside
+down in the inlay wood with a **start depth**, so glued in face down it seats on its walls with a
+glue gap under its face and its backing a saw-off gap above the surface. Optional flat-bit steps
+clear the wide floors first. Uses the §6.1 importers, placement and engine.
+- Params: part pocket|plug|pocket clearing|plug clearing ("one step per part, same settings in
+  each; clearing = a flat bit before the V-bit step"); file; cx, cy 100,100; fit width 0; rotate;
+  mirror ("flips the design; the plug is always the mirror of the pocket"); V-bit angle 0 (0–175,
+  0 = the tool's; on a clearing step, the angle of the V-bit that cuts the walls); tip flat Ø 0;
+  pocket depth 5 (min 0.1); glue gap 1; saw-off gap 2.5 (min 0.1); plug border 6 (min 0.5, plug
+  parts only); depth per pass 2 (0 = one pass); clear flat areas on (V parts only; "off when a
+  flat-bit clearing step did it"); clearing stepover 10 % of the V-bit's width at full depth (V
+  parts, when clearing is on); flat bit stepover 40 % (5–50, clearing parts); path resolution 0.1
+  (V parts); ramp angle 3 (clearing parts); feeds 1500/500. No direction field: the job's applies.
+- Angle: the field, else the tool's if it is a V-bit; otherwise error "set the V-bit angle here,
+  or make Tn a V-bit with its angle (Tools)" (on a clearing step: "set the V-bit angle here: the
+  angle of the V-bit that cuts the walls in the other step"). It must be 0 < a < 180. Warn when a
+  pocket/plug step has no V-bit ("the pocket walls need a V-bit; Tn is not one (a flat bit belongs
+  in a clearing step)") and when a clearing step has one.
+- Sizes: tanH = tan(a/2), tipR = tip/2, S = pocket depth − glue gap (error unless S > 0: "the glue
+  gap (g mm) must be less than the pocket depth (D mm)"), H = S + saw-off gap.
+- Placement as the shape cutout but with fit width only; closed shapes only (the same open-line
+  warning and errors, "an inlay needs closed outlines"). The plug parts mirror every ring about x
+  = cx. The region is built as in §6.1 step 1.
+- Carved area and depth: vDepth = D (pocket parts) or the saw-off gap (plug parts), rmax = tipR +
+  vDepth·tanH. Pocket: the shapes. Plug: the border must be at least ceil((rmax + 1)·10)/10 (the wall plus 1 mm of floor),
+  else warn "plug border raised from B to N mm so the plug walls and some floor fit inside it" and
+  use it; the area is offset(shapes, border) minus the shapes. Deepest cut: D (pocket) or H (plug).
+- **Pocket**: the §6.1 engine on the shapes with max depth D, the pass depth, flat clearing = the
+  field. **Plug**: the engine on the border area with max depth = saw-off gap and no passes, then
+  every point pushed down by S (so its walls below S are the pocket's walls turned over), then
+  split into passes: n = ceil(deepest / pass) passes, pass k floored at −k·pass (the last not
+  floored), each cut finished before the next, open cuts reversed every pass, the earlier passes
+  simplified within 0.004.
+- **Clearing parts** (flat bit radius R): flat = offset(area, −rmax); empty → error "nothing for a flat bit to clear: the V-bit reaches full depth only along
+  lines here, so the pocket/plug step does it all". Loops = offsets of flat by −(R + k·step), step
+  = flat stepover × 2R (≥ 0.05), while any remain (none → error "the D mm bit is wider than every
+  flat area here: leave the clearing to the V-bit step"); cut innermost first. Unreached spots
+  (flat minus its opening by R, cleaned ±0.1, pieces over 0.5 mm²) warn "N spot(s) of the flat
+  area narrower than the D mm bit and left for the V-bit step (keep Clear flat areas on there[, or
+  widen the plug border])". Each loop (anticlockwise round floors, clockwise round islands = climb;
+  reversed for conventional) is a `cut_loop` to the deepest cut, stepdown = depth per pass (or the
+  whole depth), with the ramp angle, no tabs. Nothing cut: error "nothing to clear".
+- Warnings: with clear flat areas on, ridge = max(0, stepR/2 − tipR)/tanH where stepR =
+  stepover × 2·rmax; if ridge ≥ the glue gap (pocket) or saw-off gap (plug): "the clearing
+  stepover leaves ridges N mm high on the pocket floor, as much as the g mm glue gap (they would
+  hold the plug off); use a smaller clearing stepover". A tip flat: "the T mm tip flat leaves the
+  pocket tipR/tanH mm shallower than the plug in narrow parts, which can hold the plug off its walls
+  there; a pointed V-bit fits exactly". When 2·(tipR + deepest·tanH) is wider than the step's tool
+  Ø, say so.
+- Notes: pocket "inlay pocket from NAME, W x H mm: D mm deep; the plug seats S mm in, leaving a g mm
+  glue gap under it"; plug "inlay plug from NAME, mirrored, W x H mm: start depth S mm, background
+  cleared to H mm for B mm round the shapes. Trim the plug blank inside that border, glue it in face
+  down, then saw through the g mm gap above the surface and plane flush"; clearing "inlay PART from
+  NAME, …: flat floor at N mm, N loops; the V-bit step then cuts the walls".
+- Checks (a 40 × 24 plate with a Ø10 island at 12,12, centred on 100,100, 60° V-bit): the pocket is
+  5 deep inside X 80…120; the plug is cleared to 6.5 out to the 6 mm border (min X 74, max Y 118),
+  mirrored (its island hole at X 108); no warnings with the defaults; **simulated fit**: turn the
+  plug over, sink it S into the pocket and compare the two carved surfaces along cross sections:
+  nowhere into the wood (> −0.03), walls touching (median gap < 0.05), 1 mm over the floor. Glue gap
+  = pocket depth is refused; a 40 % clearing stepover warns about ridges; border 2 is raised to 2.5;
+  a tip flat is warned; a flat-bit pocket clearing stays off the V walls, ramps every pass and warns
+  about narrow spots.
+
+### 6.12 Electric guitar (`guitar.electric`, Projects; THICKNESS stockT)
+A solid body for a bolt-on neck, the neck (maple, with a separate glued fretboard) and the
+fretboard, each cut on its **own blank**. One op with a **Work** choice, so a guitar is a few steps
+that differ only in Work (duplicate a step, change Work; every size stays the same). The fit is the
+common bolt-on standard; **the body and headstock outlines are original shapes** (use the points
+below, not a copy of any maker's).
+- **Coordinates**: u runs along the neck from the nut (u = 0) toward the bridge (u = scale at the
+  saddle line), v across it, + = bass side. A `Frame(x0, u0, sx, yc, sy)` maps X = x0 + sx·(u − u0),
+  Y = yc + sy·v. A blank is flipped over its long centreline (the X axis through its middle) for
+  the back, onto dowel pins in holes cut with the front.
+- Work: body top, body back, body outline, neck front, neck back rough, neck back finish, neck
+  outline, board radius, board slots, board dots, board outline.
+- Fields (defaults, mm; fields show only for the Works they serve): blank corner x/y 0; blank
+  thickness stockT 0 ("0 = the part's own": body / neck / fretboard thickness; warn when a set value
+  differs); blank margin 20 (min 10). Fit: scale 647.7 (500–800; 25-1/2"); frets 22 (18–24); width
+  at nut 42; heel width 55.56 (2-3/16"); nut to heel end 466.1 (18.35"); heel length 76.2 (3",
+  the pocket length); heel corner radius 12.7 (0 = square); pocket depth 15.88 (5/8"); pocket fit
+  0.1 a side; body thickness 44.45; neck blank 19.05; fretboard 6.35. Body: pickups HH|H
+  (bridge)|none; bridge pickup 41 and neck pickup 150 from the saddles (to the pickup centre);
+  route 71 across the strings × 40; route with ears 87 (0 = none) × ear width 14; route depth
+  19.05; neck screw hole Ø 4.75; bridge marks off; control cavity 140 × 70; cover 156 × 86 (0 = no
+  recess) × 2.5 deep; wood over the controls 6.35; pots 3 (0–5); pot hole Ø 9.53; 3-way toggle on,
+  Ø 12.7. Neck: depth at 1st fret 21.59 and 12th 22.61 (with the fretboard); shape C|D (full)|V
+  (soft); side height 2.5 (1–6); headstock 13.71; nut transition 30; heel transition 30; tuner
+  hole Ø 10; tuner spread 119.06 (6 in line, 1st to 6th post); nut to 1st post 50.8; truss rod
+  length 457.2; channel 6.35 wide × 9.52 deep; adjuster behind nut 12; adjuster access 20 (0 =
+  none) × 7.5 deep; back already carved on (neck outline). Fretboard: radius 241.3 (0 = flat);
+  slot depth 2.3; dot Ø 6.35 × 3 deep; slot depth per pass 0.5. Cutting: flip pin Ø 6.35, pins
+  into the spoilboard 6 (body top, neck front); holding tabs on, tabs 8 (2–20), 8 wide, 1.5 high,
+  cut-through 0.3 (outlines); depth per pass 3; stepover 40 % (5–70); finish stepover 10 % and
+  rough allowance 0.5 (carves); trench round the part 10 (min 4; neck back and outline); direction;
+  feeds 1500/400.
+- **Spec**: fret n at S·(1 − 2^(−n/12)). heelStart = heelEnd − heelLen (where the neck leaves the
+  body). boardEnd = max(heelEnd, last fret + 4.5). Half width at u = (nutW + (heelW − nutW)·t)/2
+  with t = clamp(u, 0, heelStart)/heelStart. Errors: last fret + 2 > heelEnd + 15 ("N frets end
+  … too far past the heel end …: fewer frets or a longer nut-to-heel"); heelEnd > S − 60 ("the heel
+  end is too close to the bridge for this scale").
+- **Curves**: centripetal Catmull-Rom splines, chords ≤ 0.6 mm. Offsets of these smooth outlines
+  by mitred vertex normals (mitre factor ≤ 4). Body outline control points (a, v), a = distance
+  toward the neck from the design's saddle line: (−197,0) (−186,−70) (−152,−125) (−96,−156)
+  (−30,−162) (30,−150) (80,−135) (140,−127) (210,−127) (255,−116) (285,−100) (303,−86) (307,−72)
+  (298,−59) (280,−49) (266,−40) (260,−30) (259.6,−15) (260,0) (259.6,15) (260,30) (267,40) (285,50)
+  (311,61) (331,74) (337,88) (329,102) (305,114) (268,126) (215,139) (145,137) (80,144) (20,156)
+  (−40,166) (−100,160) (−150,130) (−184,76), closed; u = heelStart + (257.8 − a) (257.8 = the
+  design's neck joint, so any scale keeps the joint where the heel leaves the body).
+  Neck outline (anticlockwise): the treble edge (u, −half) from u 20 to heelEnd − R, the heel end
+  with corners of R = min(heelR, half(heelEnd) − 0.5), the bass edge back to u 20, then the
+  headstock: an open spline through (40, half(40)) (20, half(20)) (0, half(0)) (−14,22.4) (−40,25.5)
+  (−100,26.2) (−160,25.6) (−188,22.5) (−202,13) (−205,0) (−199,−14) (−182,−25) (−145,−33) (−100,−35)
+  (−60,−31.5) (−28,−24.5) (−12,−22.2) (0, −half(0)) (20, −half(20)) (40, −half(40)), keeping the part
+  at u ≤ 20. Fretboard outline: the same edges from u 0 to boardEnd with a square end. Tuner posts
+  at u = −(firstPost + k·spread/5), k = 0…5, v = 12.5.
+- Pockets: rounded rectangles (centre, length along u, width along v, corner radius) cleared with
+  `ring_pocket` (§3) from the middle out; error "NAME (W wide) is narrower than the D bit". Holes
+  and pins are §5 circular pockets with this op's stepdown, stepover, feeds and direction. A hole
+  from a pocket floor uses a context whose top is lowered by that depth. A hole smaller than bit +
+  0.05: error "NAME ØD is smaller than the B bit: use a smaller bit".
+- **Body** (frame: x0 = x, u0 = the blank's far u, sx = −1, so the neck points to +X; yc = y +
+  W/2; sy = −1 for top and outline, +1 for the back): pins at u = max outline u + pin/2 + 10 (tail)
+  and heelStart − 25 (between the horns), v 0; blank from min u − margin to max(max u + margin, tail
+  pin + pin/2 + 3), W = 2·(max |v| + margin); error "a flip pin lands on the body: make Blank margin
+  bigger" if a pin is inside or within pin/2 + 2 of the edge. Note "body blank L x W x T mm; the
+  centreline runs along X through the blank's middle".
+  - **body top**: neck pocket from heelStart − (heelR + 8) (open past the body edge) to heelEnd +
+    fit, width heelW + 2·fit, corner heelR, depth pocketD; warn if under 6 mm of wood beside it at
+    heelStart + 12/30/50. Neck screw holes at heelEnd − heelLen/2 ± 25.4, v ± 19.05, from the pocket
+    floor, depth T − pocketD + cut-through + 0.2; when the hole is under bit + 0.05, peck 2 mm spots
+    instead and warn "neck screw holes are 4.75, under the B bit: spotted only, drill 3/16" through".
+    Pickup routes at u = S − distance: route routeW (along u) × routeL, corner 3, then the ears
+    earW × earL, corner 2 (when earL > routeL), both routeD deep; errors when a route reaches the
+    fretboard end (u − routeW/2 < boardEnd + 2 or < heelEnd + 4) or two routes overlap (neckPU −
+    bridgePU < routeW + 6). Bridge marks: 0.3 deep ticks from v ±42 to ±52 at u = S and along v 0
+    from S + 55 to S + 70. Flip pins through T + pins-into-spoilboard. Notes: "saddle line (scale S)
+    is N mm from the pocket's heel end; set a hardtail bridge with its saddles ~3/4 forward and the
+    high-E saddle there"; "fretboard top sits N mm above the body (neck + board − pocket)"; "neck
+    screws: 4 x #8 x 1-3/4" with a 2" x 2-1/2" plate; clamp the neck in the pocket and drill 1/8"
+    pilots into the heel through the body holes".
+  - **body back**: control cavity centred u = S + 40, v = −95 (treble lower bout), depth T − wood
+    over the controls (error if ≤ cover depth + 2). Error "the control cavity doesn't fit the body
+    with 6 mm of wood round it" unless the larger of cavity and cover (corner 20) sits inside the
+    outline with 6 mm to spare. Cover recess (corner 25, cover depth), then the cavity (corner 19).
+    Holes through the wood left over it (depth wood + cut-through + 0.2, from the cavity floor):
+    toggle first, then the pots, along u centred on the cavity at pitch min(38, (cavL − 2·largest
+    Ø − 10)/(n − 1)). Note the cavity depth, long-shaft pots, and that wire and jack holes are
+    drilled by hand.
+  - **body outline**: error if r > (the tightest concave radius of the outline, from 3-point
+    circles over ~3 mm) − 0.3 ("the cutaways curve at N mm radius: the bit must be under N mm");
+    warn "the outline is N deep: the bit needs that much cutting length" when T + cut-through >
+    2.2·Ø + 10. Offset the outline by +r, climb = clockwise, `cut_loop` to T + cut-through with the
+    tabs. Note the uncut arm/belly contours and round-over.
+  - Every body Work notes the order: "body top (pins drilled) -> flip over the centreline onto the
+    pins -> body back -> flip back -> body outline".
+- **Neck** (frame: x0 = x, u0 = lowest u, sx = +1, yc = y + W/2, sy = +1 for the front, −1 for the
+  back Works and the outline): pins at min u − pin/2 − 10 and max u + pin/2 + 10; the blank
+  covers the outline and the pins (+ pin/2 + 2) plus margin, W = 2·(max |v| + margin). Errors: the
+  headstock or the neck (t12 − board) thicker than T; with carved on, tab height > side height −
+  0.3 on the outline. Note "neck blank L x W x T mm (maple, quartersawn if you can); centreline
+  along X".
+  - **neck front**: truss rod channel (stepdown at most 2): from ua = −rodBehind to ub = ua + rodLen
+    + 1.5 (error if past heelEnd − 8), rodW wide, rodD deep, square corners; the first 101.6 deepened
+    to rodD + 0.8; an adjuster housing 54 long × rodW + 3.18 wide, rodD + 0.8 deep from ua; the access
+    slot from ua − access to ua + 2, 11.1 wide, corner 5.55, accessD deep. Tuner holes through (T +
+    cut-through + 0.2) at the posts; error if a post is off the headstock or within Ø/2 + 6 of its
+    edge. Flip pins. Notes: the channel's span from the nut and the adjuster access; "tuner posts N
+    mm apart, low E nearest the nut; flat headstock: fit string trees for B/E".
+  - **Neck heights** (above the fretboard glue face): d(u) = clamp(d1 + (u − f1)(d12 − d1)/(f12 − f1),
+    s + 1, T) with d1 = t1 − board, d12 = t12 − board, f1/f12 the 1st/12th fret. Across: a = |v|/
+    half(u); a ≥ 1 → s (the side height); else s + (d − s)·(1 − aⁿ)^(1/n) with n = 2 (C), 2.6 (D),
+    1.45 (V). Along: hsT for u < −nut transition; a smoothstep blend (3t² − 2t³) from hsT to the
+    profile over the nut transition; the profile; a smoothstep blend to T over the heel transition
+    before heelStart; T (the heel, full thickness) beyond.
+  - **neck back rough / finish**: refuses a V-bit; finishing without a ball nose warns. Height
+    field over a band = outline offset by the trench (error unless trench > bit + 1): neck heights
+    inside the outline grown by dv + 0.1, the side height s in the trench, T elsewhere. Rough with
+    levels evenly from T down to s + allowance (count = ceil((T − s − allowance)/stepdown)), each
+    held to surface + allowance; finish in one pass on the surface. Note "neck t1 deep at the 1st
+    fret and t12 at the 12th (with a B board), SHAPE shape; headstock H; heel left full T".
+  - **neck outline**: cut from the back. Offset +r, `cut_loop` to T + cut-through with tabs, from a
+    floor of T − s − 0.3 when carved (the trench; 0 if the trench is narrower than 2r + 0.5), with
+    **feed_in** (§3). Notes: order "neck front (truss rod, tuners, pins) -> flip over the
+    centreline onto the pins -> neck back rough -> finish (ball nose) -> neck outline".
+- **Drop-cutter raster** (neck carve, fretboard radius): heights sampled on lines across the part
+  (constant u) every du along u and dv = min(0.5, r/3) across, with du = stepover/q and q =
+  ceil(stepover/0.5), cutting every q-th line (so the footprint is sampled at ≤ 0.5 mm). The tip
+  height at a point = max over the tool's disc offsets of (height + lift), lift 0 for flat and
+  √(r² − d²) − r for a ball (roughing treats every bit as flat); beyond the field the height is T.
+  Skip a neighbour line no higher than this one (within 0.01). Zig-zag along the lines; link line
+  to line along the last line to the next start column, then across the lines in between at that
+  column, each point at its own drop height (never dipping below what the tool may cut); the first
+  line rapids to safe Z, over, to the clearance plane, then plunges at the plunge feed. Simplify
+  each line within 0.003 in height. Roughing levels cut only where the target is below the level
+  above; lift to the clearance plane after each level. Must stay within 0.15 mm of the target
+  surface.
+- **Fretboard** (frame not mirrored, nut end at X = x + margin): sag(v) = R − √(R² − v²); error
+  if the sag at the board's edge > T − 2. Note "fretboard blank L x W x T mm; nut end at X N; F frets,
+  board N long".
+  - **board radius**: error if R = 0; warn without a ball nose. Height T − sag(v) over the outline
+    offset by r + 2. If the edge sag > stepdown, rough in levels (allowance 0.3) first, then finish.
+  - **board slots**: warn when the bit is over 0.7 ("fret slots come out D wide: frets want 0.58
+    (0.023"); use a 0.6 mm bit or saw them, using these as marks"). Each fret: a line across at u =
+    fret position, v from −(half + r + 1) to +, in max(2, ceil(2w)) pieces, each point at top −
+    sag(v) − depth; levels of slotD/ceil(slotD/slot step), alternating direction; safe Z between
+    slots. Note the depth and the 1st and 12th positions.
+  - **board dots**: at frets 3, 5, 7, 9, 12, 15, 17, 19, 21, 24 (up to the fret count), halfway
+    between fret n − 1 and n; one at v 0, or two at v = ±half/2 at 12 and 24; each from the radius
+    surface (top lowered by sag(v)), dot depth deep.
+  - **board outline**: offset +r, `cut_loop` to T + cut-through with tabs. Notes: order "board radius
+    (ball nose) -> board slots (0.6 mm bit) -> board dots -> board outline; glue it to the neck with
+    its nut end at the neck's nut line".
+- Bit too small (radius < 0.05) is an error except for slots.
+- Checks: 12th fret at S/2, 21st at 455.14 on 647.7; body top: pocket floor 15.88 deep and 55.76
+  wide, routes 19.05 deep, pins down to −50.45, note "181.6 mm from the pocket's heel end"; body
+  outline to −44.75 with the cutting-length warning; body back holes to −44.95; a 260 cavity, 70
+  neck pickup distance and a 40 mm bit are refused; neck front channel at −9.52 and −10.32 and six
+  tuner bores (−19.55) at the posts; neck finish 21.59/22.61 deep (with the board) at the 1st/12th
+  fret on the centreline, generated in under 20 s; neck outline starts at −16.25; neck carve
+  refuses a V-bit; 22 slots at the fret positions with a 0.6 bit, a 6.35 bit warned; the 9-1/2"
+  radius is 0 at the centre and −sag at the board's edge 5 mm from its end; dots build with a 3.175
+  bit. Default blanks: body 574 × 372, neck 748 × 110, fretboard 510 × 96.
+
 ---
 
 ## 7. Data
@@ -942,7 +1222,8 @@ check against your phone".
 Give every op its own small pictogram (stacked lines for facing, a nested rect for pocket, a
 dashed rect for profile, three dots for drill holes, a dotted circle for bolt circle, a dome
 curve, a ruler, a tick dial, a V for V-carve, a framed rect for scroll frame, a box for box panels,
-a phone on a base, a speaker cabinet, a sensor box with an arm for the rudder sensor, …).
+a phone on a base, a speaker cabinet, a sensor box with an arm for the rudder sensor, a star
+with a hole for the shape cutout, a V pocket over its plug for the inlay, a guitar body, …).
 
 ---
 
@@ -951,8 +1232,12 @@ a phone on a base, a speaker cabinet, a sensor box with an arm for the rudder se
 Add a **Self-test** button in the Machine (gear) section. The checker lives in `sim/check.py`,
 called through `api.selftest_op_json(op_id)`. It runs every op with its defaults (and a demo
 picture / built-in ornament where an op needs one) on a scratch job, using a suitable tool (V-bit
-60° for V ops and 90° for the mitre box, ball for relief finishing, 3.175 flat for the stands, a
-3.175 flat for the rudder sensor, a 6.35 flat for everything else including the dome), and reports pass/fail per op:
+60° for V ops and the inlay and 90° for the mitre box, ball for relief finishing, 3.175 flat for
+the stands, a 3.175 flat for the rudder sensor, a 6.35 flat for everything else including the dome),
+and reports pass/fail per op. The shape cutout runs through 12 mm stock and the inlay as its plug,
+both on a built-in DXF plate (80 × 50 with a Ø16 hole at 20,25). The guitar runs every Work, each with
+its bit: 6.35 ball for neck back finish and board radius, 0.6 flat (feeds 400/50) for board slots,
+3.175 flat for board dots, 6.35 flat for the rest:
 1. `ok` and non-empty G-code, no `NaN`/`Infinity`/`-0`.
 2. The G-code parses back into moves. Every G1/G2/G3 has an F in effect, and no arc is over
    180°. No G0 goes into material: keep a 0.5 mm grid of the deepest Z cut so far, stamping each
@@ -976,7 +1261,8 @@ Also check by hand: the Sim view shows no red gouges for any op's defaults.
 3. Preview (Top/Side, stock drawing, bands), G-code pane, Sim.
 4. The standard library (§5), then the self-test.
 5. The generators (§6) in this order: speaker enclosure, V-carve (+ SVG/DXF), scroll frame, image
-   relief, box panels, V-bit mitre box, phone stand, landscape stand, rudder angle sensor.
+   relief, box panels, V-bit mitre box, phone stand, landscape stand, rudder angle sensor, shape
+   cutout, V-carve inlay, electric guitar.
 6. The G-code scanner (§4.6): its checks on small files with one mistake each, then every op's own
    G-code must scan without errors or warnings.
 7. A final pass: every op runs with its defaults, the self-test is all green, the layout works
